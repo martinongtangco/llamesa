@@ -204,6 +204,8 @@ So each GPU holds one full 262144-token session plus about half of another. Memo
 
 ### Two-GPU split (TP2) was not run
 
+Superseded on 2026-12-01: TP2 on Radiance 2.2.0 with the symmetric R9700 pair ran cleanly; see "Two-GPU server (TP2): Qwen3.8-Flash-Next" below. The original note follows.
+
 The Radiance issue tracker (read 2026-11-07) has open reports of TP2 wedging both cards on 2x R9700: #409 (stock 1.16.0 wedges within 2 to 10 minutes; stock 1.17.0 wedged permanently at about 6 minutes, twice; `--p2p off` does not avoid it; both wires affected; unmerged patches proposed), #415 (a card reset froze the machine) and #356. There is no watchdog flag, and I have no sudo to reset a GPU, so I did not run TP2 without your explicit go-ahead and a reboot available.
 
 ### Quality, VRAM, power, startup, stability
@@ -438,6 +440,44 @@ Found in use: a long prompt is refused (`the prompt is 1555 tokens; this model t
 - First frame: `input_reference` as a JSON data URL. Verified on the server: frame 0 of the clip is the given image (a solid test image came back pixel-exact), and the brief's model photo carried through a 5 s portrait clip.
 - `/llamesa-video` (Pi) and `/video` (client): a `.md`/`.txt` path in the description is read and always condensed by Qwen into one shot; images named in it or linked from the brief are offered as the first frame; a refused over-long prompt is condensed by Qwen and retried once. The prompt writer gets the same no-on-screen-text rule.
 - `negative_prompt` is accepted by the server, but the distilled model runs unguided (`guidance_scale` 1.0), so it is not used.
+
+## Two-GPU server (TP2): Qwen3.8-Flash-Next (2026-12-01/02)
+
+Radiance 2.2.0 with `tp: 2` across both R9700s ran every test below without a wedge, reset or error line, so the TP2 hang reports in "Two-GPU split (TP2) was not run" above (1.16/1.17, the old asymmetric pair) did not reproduce on the symmetric pair with 2.2.0. The model is `StillDeadcode/qwen3.8-next-flash-fp8-iq4r-moe` (113.6 GiB, an MoE whose routed experts do not fit two cards): `placement: expert_tiered` keeps the hottest experts in VRAM and streams the rest from a pinned host pool and the file on disk.
+
+### Settings that work
+
+The model card's three headline flags (`tp 2`, `expert_tiered`, `host-pool-mib 12288`) alone fail at startup with out of memory: without `max-num-seqs`, Radiance plans KV for 256 sequences in bf16 and leaves 0 B for experts. The full card settings work, in 2.x YAML keys: `max-num-seqs: 8`, `kv-cache-dtype: i8` (the 1.x `fp8`), `tp-wire: wht6`, `max-num-batched-tokens: 2048`, `gpu-headroom-mib: 96`. 2.x has no `expert-vs-cache-ratio`. At the full 262144 context the 12 GiB pool leaves experts 0.4 GiB per card short; `host-pool-mib: 14336` fixes it (about 33 GB of host RAM in use, 31 GB left).
+
+### Results (TP2 Flash-Next vs Qwen3.8-27B)
+
+Same seeded prompts for every server, 256 tokens out, reasoning off. "32k" came out at about 43k tokens.
+
+| | Flash TP2, MTP on | Flash TP2, MTP off | 27B iq5r-v4, Radiance TP1, spec on | 27B, spec off | 27B Q4_K_XL, llama.cpp `-big` |
+|---|---|---|---|---|---|
+| Decode tok/s at 2.5k / 10k / 43k | 224 / 234 / 209 | 110 / 110 / 104 | 153 / 154 / 142 | 32 / 31 / 30 | 22 / 22 / 20 |
+| Prefill tok/s at 2.5k / 10k / 43k | 1,940 / 2,265 / 2,170 | 2,470 / 2,820 / 2,670 | 3,050 / 2,950 / 2,530 | same | 404 / 575 / 546 |
+| Tool calls, 25 runs x 2 turns: malformed / leaked / no call | 0 / 0 / 0 | | 0 / 0 / 0 | | 0 / 0 / 0 |
+| GPUs | both | both | one | one | both |
+
+Long context (Flash TP2, 262144, host pool 14 GiB): needles found at 102k (50%), 194k (10, 50, 90%) and 256k (50%). Prefill 2,609 tok/s at 102k, about 3,200 at 194k, 1,838 at 256k (139 s to first token); decode 71, 100 to 125, and 41 tok/s.
+
+Pi 1.7.0 session (isolated agent dir, max thinking, a small Python repo with six planted bugs plus a new CLI command and tests, graded by 12 hidden checks): Flash 55 s, 16 tool calls, 0 tool errors, 12/12; the 27B on Radiance TP1 59 s, 0 tool errors, 11/12 (it missed the date order in `between()`). One run each.
+
+Under load the startup report flagged both PCIe links below their maximum: card A ran x4 of its slot's x8, card B 16 of 32 GT/s. Radiance suggests a reboot for a link stuck low after long uptime.
+
+### Built: the `tp2` instance
+
+A Radiance instance may list several GPUs: `radiance.instances.tp2 = {"gpus": [0, 1], "port": 1238, ...}` (example in `config/server.example.json`). The server runs one container with `ROCR_VISIBLE_DEVICES=0,1`, `cards: [0, 1]` and `tp: 2`. It may set its own `models_dir`, `default_context`, `max_num_seqs`, `kv_cache_dtype`, `gpu_headroom_mib`, `image`, `served_model_name`, `placement`, `host_pool_mib`, `tp_wire`, `max_num_batched_tokens`, `prefix_cache_mib` and `min_free_ram_mb`. It needs a 2.x image.
+
+| Piece | Behaviour |
+|---|---|
+| `start-rad --gpu tp2 --model N` | the only way it starts: `start-rad` and `restart-rad` without `--gpu` still mean the per-GPU instances. Refuses while a per-GPU instance, the video server or `-big` holds either GPU, or while another process holds more than 2 GiB of VRAM on one. Skips the whole-file RAM guard (the model is larger than RAM by design) and checks `min_free_ram_mb` instead (default 36864). |
+| `stop-rad`, `status-rad` | without `--gpu` they cover every instance, `tp2` included. Status adds `gpus` and `tp`, and `devices` lists both cards. |
+| `list-models-rad --gpu tp2` | lists the instance's own `models_dir` with its `default_context` |
+| Guards elsewhere | `start-rad --gpu r9700a/b`, `start-gen`, `start` (llama.cpp, one GPU) and `start-dual` refuse while `tp2` holds their GPU, naming it. `start-big` already refused on any Radiance port. |
+| Client `/start-tp2` | asks before stopping per-GPU Radiance instances or the video server, then picks a model from the instance's directory, thinking, context; header pill "radiance · TP2 · 2 GPUs". `/start` and `/start-2nd` refuse while `tp2` runs; `/stop`, `/restart`, `/health`, `/logs` and chat work on it as on any instance. `/video` offers to stop it. |
+| Pi extension | `/llamesa` shows the `tp2` instance on both GPUs with its port; the video tool sees it as holding the video GPU. Pi needs a provider entry for port 1238 in `~/.pi/agent/models.json` to chat with it (not written by this repo). |
 
 ## Open items
 
