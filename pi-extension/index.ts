@@ -46,7 +46,8 @@ interface GpuStatus {
   ram_total_mb: number;
 }
 
-// Radiance (-rad) instance status. gpu_id is the instance key (r9700a/r9700b).
+// Radiance (-rad) instance status. gpu_id is the instance key (r9700a/r9700b,
+// or tp2 for one server across both GPUs). gpus/tp are absent on older servers.
 interface RadStatus {
   gpu_id: string;
   running: boolean;
@@ -56,10 +57,21 @@ interface RadStatus {
   port: number;
   uptime: string | null;
   devices: Array<{ id: string; vram_used_bytes: number; vram_total_bytes: number; gpu_busy_percent: number }>;
+  gpus?: number[];
+  tp?: number;
   thinking: boolean;
   cpu_percent: number;
   ram_used_mb: number;
   ram_total_mb: number;
+}
+
+// The running Radiance instance that holds GPU index `gpu`: the per-GPU one on
+// its port, or a multi-GPU (tensor-parallel) one whose gpus include it.
+function radOnGpu(rad: RadStatus[] | null, gpu: number, port?: number): RadStatus | undefined {
+  return (
+    rad?.find((r) => r.running && port !== undefined && r.port === port) ??
+    rad?.find((r) => r.running && (r.gpus?.length ?? 1) > 1 && r.gpus!.includes(gpu))
+  );
 }
 
 type CommandCtx = Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1];
@@ -286,13 +298,16 @@ function mergeStatus(gpus: GpuStatus[], rad: RadStatus[] | null, gen: GenStatus 
         hostStatsValid: false,
       };
     }
-    const r = rad?.find((x) => x.port === g.port);
+    // A multi-GPU instance listens on its own port, so it is matched by GPU
+    // index; it then shows on every GPU it spans, with its own port.
+    const r = radOnGpu(rad, g.gpu_id, g.port) ?? rad?.find((x) => x.port === g.port);
     const radUp = r?.running === true;
     const up = radUp || g.running;
+    const devIdx = Math.max(0, r?.gpus?.indexOf(g.gpu_id) ?? 0);
     return {
       gpuId: g.gpu_id,
       name: g.gpu_name,
-      port: g.port,
+      port: radUp ? r!.port : g.port,
       running: up,
       model: radUp ? (r!.model ?? r!.name) : g.running ? g.model : null,
       uptime: radUp ? r!.uptime : g.running ? g.uptime : null,
@@ -300,7 +315,7 @@ function mergeStatus(gpus: GpuStatus[], rad: RadStatus[] | null, gen: GenStatus 
       // VRAM and GPU busy are per-card sysfs values: valid for either backend.
       vramUsed: g.vram_used_bytes,
       vramTotal: g.vram_total_bytes,
-      gpuBusy: r?.devices[0]?.gpu_busy_percent ?? g.gpu_busy_percent,
+      gpuBusy: r?.devices[devIdx]?.gpu_busy_percent ?? g.gpu_busy_percent,
       // Host stats: radiance fills them when its instance runs; llama.cpp
       // fills them when its server runs. Otherwise they are zeros.
       cpuPercent: radUp ? r!.cpu_percent : g.running ? g.cpu_percent : 0,
@@ -611,7 +626,7 @@ async function ensureGenServer(ctx: UiLike, mayStopChat = true): Promise<number>
   if (gen.running) return gen.port;
   const rad = await getRadStatus();
   const radKey = gen.gpu === 1 ? "r9700b" : "r9700a";
-  const blocker = rad?.find((r) => r.gpu_id === radKey && r.running);
+  const blocker = rad?.find((r) => r.gpu_id === radKey && r.running) ?? radOnGpu(rad, gen.gpu);
   if (blocker && !mayStopChat) {
     throw new Error(
       `the video server needs GPU ${gen.gpu}, which is running the chat model ${blocker.model ?? ""} on port ${blocker.port}. ` +

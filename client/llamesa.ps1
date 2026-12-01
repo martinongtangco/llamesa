@@ -489,8 +489,23 @@ function Get-RadRunning {
     return @(Get-RadInstances | Where-Object { (Get-Prop $_ 'running' $false) -eq $true })
 }
 
-# One status object for the dashboard header: the per-GPU bars of every
-# instance, the models joined, ports joined, and an instance count.
+# A multi-GPU (tensor-parallel) instance, e.g. "tp2" with gpus [0, 1]: one
+# server across both GPUs. Older servers send no tp/gpus, so those count as
+# per-GPU instances.
+function Test-RadMulti {
+    param($inst)
+    if ($null -eq $inst) { return $false }
+    return ([int](Get-Prop $inst 'tp' 1) -gt 1) -or (@(Get-Prop $inst 'gpus' @()).Count -gt 1)
+}
+
+# The per-GPU instances, in config order (what /start and /start-2nd address).
+function Get-RadSlotInstances {
+    return @(Get-RadInstances | Where-Object { -not (Test-RadMulti $_) })
+}
+
+# One status object for the dashboard header: the GPU bars of the running
+# instances (of the per-GPU ones when nothing runs, so each card shows once),
+# the models joined, ports joined, and how many GPUs are serving.
 function ConvertTo-RadCombinedStatus {
     param($status)
     if ($null -eq $status) { return $null }
@@ -498,14 +513,16 @@ function ConvertTo-RadCombinedStatus {
     if ($list.Count -le 1) { return $list[0] }
     $running = @($list | Where-Object { (Get-Prop $_ 'running' $false) -eq $true })
     $first = if ($running.Count -gt 0) { $running[0] } else { $list[0] }
+    $barSource = if ($running.Count -gt 0) { $running } else { @($list | Where-Object { -not (Test-RadMulti $_) }) }
     $devices = @()
-    foreach ($i in $list) {
+    foreach ($i in $barSource) {
         $d = Get-Prop $i 'devices' $null
         if ($d) { $devices += @($d) }
     }
     $models = @($running | ForEach-Object { Get-Prop $_ 'model' '' } | Select-Object -Unique)
-    $modelText = if ($models.Count -eq 1) { "{0} x{1}" -f $models[0], $running.Count } else { $models -join " + " }
+    $modelText = if ($running.Count -le 1 -or $models.Count -ne 1) { $models -join " + " } else { "{0} x{1}" -f $models[0], $running.Count }
     $ports = (@($running | ForEach-Object { Get-Prop $_ 'port' '' }) -join " · ")
+    $tp = [int](@($running | ForEach-Object { [int](Get-Prop $_ 'tp' 1) } | Measure-Object -Maximum).Maximum)
     return [PSCustomObject]@{
         running      = ($running.Count -gt 0)
         model        = $modelText
@@ -518,7 +535,8 @@ function ConvertTo-RadCombinedStatus {
         cpu_percent  = Get-Prop $first 'cpu_percent' 0
         ram_used_mb  = Get-Prop $first 'ram_used_mb' 0
         ram_total_mb = Get-Prop $first 'ram_total_mb' 0
-        instances    = [Math]::Max($running.Count, 1)
+        instances    = [Math]::Max($devices.Count, 1)
+        tp           = [Math]::Max($tp, 1)
     }
 }
 
@@ -532,7 +550,10 @@ function Select-RadInstance {
 }
 
 function Get-RadModelList {
-    $raw = Invoke-ServerCommand "list-models-rad" -raw
+    param([string]$Key = "")
+    # A multi-GPU instance has its own models directory: list-models-rad --gpu <key>.
+    $cmd = if ($Key) { "list-models-rad --gpu $Key" } else { "list-models-rad" }
+    $raw = Invoke-ServerCommand $cmd -raw
     if (-not $raw) { return @() }
 
     try {
@@ -892,7 +913,11 @@ function Show-HeaderBig {
     $w = Get-ViewportWidth
     $engineLabel = if ($Radiance) { "Radiance engine" } else { "Vulkan combined-VRAM" }
     $radN = [int](Get-Prop $status 'instances' 1)
-    $backendPill = if ($Radiance) { "radiance · {0} GPU{1}" -f $radN, $(if ($radN -ne 1) { "s" } else { "" }) } else { "vulkan · both GPUs" }
+    $radTp = [int](Get-Prop $status 'tp' 1)
+    $backendPill = if ($Radiance) {
+        if ($radTp -gt 1) { "radiance · TP{0} · {1} GPUs" -f $radTp, $radN }
+        else { "radiance · {0} GPU{1}" -f $radN, $(if ($radN -ne 1) { "s" } else { "" }) }
+    } else { "vulkan · both GPUs" }
 
     # Line 1 — logo + tagline
     $logo    = "{0}LL{1}a{2}M{3}esa{4}" -f $teal, $amber, $teal, $amber, $reset
@@ -1589,7 +1614,7 @@ function Wait-RadInstance {
 function Cmd-StartRadSlot {
     param([ValidateSet("first", "second")][string]$Slot)
 
-    $instances = @(Get-RadInstances)
+    $instances = @(Get-RadSlotInstances)
     $idx = if ($Slot -eq "first") { 0 } else { 1 }
     if ($instances.Count -le $idx) {
         Write-Host ("{0}No {1} Radiance instance is configured on the server (radiance.instances).{2}" -f $red, $Slot, $reset)
@@ -1602,6 +1627,11 @@ function Cmd-StartRadSlot {
     $big = Get-BigStatus
     if ($big -and $big.running) {
         Write-Host ("{0}The llama.cpp combined-VRAM server is using both GPUs. /stop it first.{1}" -f $red, $reset)
+        return
+    }
+    $multi = @(Get-RadRunning | Where-Object { Test-RadMulti $_ })
+    if ($multi.Count -gt 0) {
+        Write-Host ("{0}Radiance {1} ({2}) is using both GPUs. /stop it first.{3}" -f $red, $multi[0].gpu_id, (Get-FriendlyModelName $multi[0].model), $reset)
         return
     }
     if ((Get-Prop $target 'running' $false) -eq $true) {
@@ -1669,6 +1699,88 @@ function Cmd-StartRadSlot {
     Write-Host ""
     Write-Host ("{0}Starting {1} on the {2} (port {3})...{4}" -f $cyan, $model.name, $label, $target.port, $reset)
     $result = Invoke-ServerCommandChecked ("start-rad --gpu {0} --model ""{1}"" --thinking {2} {3} {4}" -f $key, $model.name, $thinking, $ctxArg, $parallelArg)
+    Write-Host ($result.Output -join "`n")
+    if ($result.ExitCode -ne 0) {
+        Write-Host ("{0}start failed — see error above.{1}" -f $red, $reset)
+        return
+    }
+    $Script:ActiveMode = "rad"
+    Wait-RadInstance -Key $key
+}
+
+# ── Command: /start-tp2 ───────────────────────────────────────────────────
+# Radiance across both GPUs (a radiance.instances entry with "gpus": [0, 1]):
+# one tensor-parallel server on its own port, for models too big for one card
+# (Qwen3.8-Flash-Next, an MoE whose experts are tiered between VRAM, a pinned
+# host pool and the file on disk). It needs both GPUs to itself, so whatever
+# else holds a GPU is stopped first, but only after asking.
+function Cmd-StartRadTp2 {
+    $inst = @(Get-RadInstances | Where-Object { Test-RadMulti $_ }) | Select-Object -First 1
+    if (-not $inst) {
+        Write-Host ("{0}No multi-GPU Radiance instance is configured on the server (a radiance.instances entry with ""gpus"": [0, 1]).{1}" -f $red, $reset)
+        return
+    }
+    $key = $inst.gpu_id
+
+    $big = Get-BigStatus
+    if ($big -and $big.running) {
+        Write-Host ("{0}The llama.cpp combined-VRAM server is using both GPUs. /stop it first.{1}" -f $red, $reset)
+        return
+    }
+    $dual = Get-DualStatus
+    $dualInstances = @()
+    if ($dual -is [array]) { $dualInstances = $dual } elseif ($dual) { $dualInstances = @($dual) }
+    if (@($dualInstances | Where-Object { $_.running -eq $true }).Count -gt 0) {
+        Write-Host ("{0}llama.cpp one-per-GPU instances are running. /stop them first.{1}" -f $red, $reset)
+        return
+    }
+
+    # Per-GPU Radiance instances and the video server each hold one GPU.
+    $blockers = @(Get-RadRunning | Where-Object { $_.gpu_id -ne $key })
+    $gen = Get-GenStatus
+    $genUp = ($gen -and $gen.running)
+    if ($blockers.Count -gt 0 -or $genUp) {
+        $what = @($blockers | ForEach-Object { "{0} on {1} (port {2})" -f (Get-FriendlyModelName $_.model), $_.gpu_id, $_.port })
+        if ($genUp) { $what += "the video server (GPU {0})" -f $gen.gpu }
+        $ans = Read-Host ("Radiance {0} needs both GPUs, which are running {1}. Stop {2}? (y/N)" -f $key, ($what -join " and "), $(if ($what.Count -gt 1) { "them" } else { "it" }))
+        if ($ans -notmatch '^[yY]') { Write-Host ("{0}Cancelled.{1}" -f $gray, $reset); return }
+        foreach ($b in $blockers) {
+            $r = Invoke-ServerCommandChecked ("stop-rad --gpu {0}" -f $b.gpu_id)
+            if ($r.ExitCode -ne 0) { Write-Host ($r.Output -join "`n"); Write-Host ("{0}stop failed — see error above.{1}" -f $red, $reset); return }
+        }
+        if ($genUp) {
+            $r = Invoke-ServerCommandChecked "stop-gen"
+            if ($r.ExitCode -ne 0) { Write-Host ($r.Output -join "`n"); Write-Host ("{0}stop-gen failed — see error above.{1}" -f $red, $reset); return }
+        }
+        Start-Sleep -Seconds 3
+    }
+    if ((Get-Prop $inst 'running' $false) -eq $true) {
+        Write-Host ("{0}Radiance {1} is already running (port {2}); starting again replaces it.{3}" -f $amber, $key, $inst.port, $reset)
+    }
+
+    Write-Host ("{0}Fetching models for {1}...{2}" -f $cyan, $key, $reset)
+    $models = @(Get-RadModelList -Key $key)
+    if ($models.Count -eq 0) {
+        Write-Host ("{0}No .rad models in the models_dir of instance {1}.{2}" -f $red, $key, $reset)
+        return
+    }
+    $model = Read-SelectList -Items $models -LabelFn { param($m) Format-ModelLabel $m } `
+        -HeaderFn { Write-Host ("  {0}Select a Radiance model for both GPUs (TP{1}, port {2}):{3}" -f $white, (Get-Prop $inst 'tp' 2), $inst.port, $reset) }
+    if (-not $model) { Write-Host ("{0}Cancelled.{1}" -f $gray, $reset); return }
+
+    $thinkChoice = Read-SelectList -Items @("on", "off") -LabelFn { param($x) $x } `
+        -HeaderFn { Write-Host ("  {0}Thinking mode?{1}" -f $white, $reset) }
+    if (-not $thinkChoice) { Write-Host ("{0}Cancelled.{1}" -f $gray, $reset); return }
+    $thinking = if ($thinkChoice -eq "on") { "true" } else { "false" }
+
+    $ctxSuggestion = $null
+    $modelCtx = Get-Prop $model 'context_length' $null
+    if ($modelCtx) { $ctxSuggestion = [int]$modelCtx }
+    $ctxArg = Read-CtxArg -SuggestedMax $ctxSuggestion
+
+    Write-Host ""
+    Write-Host ("{0}Starting {1} across both GPUs (port {2}, about 30-60 s)...{3}" -f $cyan, $model.name, $inst.port, $reset)
+    $result = Invoke-ServerCommandChecked ("start-rad --gpu {0} --model ""{1}"" --thinking {2} {3}" -f $key, $model.name, $thinking, $ctxArg)
     Write-Host ($result.Output -join "`n")
     if ($result.ExitCode -ne 0) {
         Write-Host ("{0}start failed — see error above.{1}" -f $red, $reset)
@@ -2804,11 +2916,14 @@ function Cmd-Video {
     # Start the video server if needed; never stop a chat model without asking.
     if (-not $gen.running) {
         $genKey = if ([int]$gen.gpu -eq 1) { "r9700b" } else { "r9700a" }
-        $blocker = @(Get-RadRunning | Where-Object { $_.gpu_id -eq $genKey })
+        # The per-GPU instance on that GPU, or a multi-GPU one spanning it.
+        $blocker = @(Get-RadRunning | Where-Object {
+            $_.gpu_id -eq $genKey -or ((Test-RadMulti $_) -and (@(Get-Prop $_ 'gpus' @()) -contains [int]$gen.gpu))
+        })
         if ($blocker.Count -gt 0) {
             $ans = Read-Host ("The video server needs GPU {0}, which is running {1} (port {2}). Stop it? (y/N)" -f $gen.gpu, (Get-FriendlyModelName $blocker[0].model), $blocker[0].port)
             if ($ans -notmatch '^[yY]') { Write-Host ("{0}Cancelled.{1}" -f $gray, $reset); return }
-            $null = Invoke-ServerCommandChecked ("stop-rad --gpu {0}" -f $genKey)
+            $null = Invoke-ServerCommandChecked ("stop-rad --gpu {0}" -f $blocker[0].gpu_id)
             Start-Sleep -Seconds 3
         } else {
             $ans = Read-Host ("Start the video server on GPU {0} (port {1}, about 15 s)? (Y/n)" -f $gen.gpu, $gen.port)
@@ -2923,6 +3038,7 @@ function Cmd-Config {
 $Script:PaletteCommands = @(
     [PSCustomObject]@{ Name = "start";    Desc = "start Radiance on the first GPU (main port)" }
     [PSCustomObject]@{ Name = "start-2nd"; Desc = "start Radiance on the second GPU (next port), same as first" }
+    [PSCustomObject]@{ Name = "start-tp2"; Desc = "start Radiance across both GPUs (tensor-parallel, big MoE models)" }
     [PSCustomObject]@{ Name = "start-big"; Desc = "start llama.cpp across both GPUs (combined VRAM)" }
     [PSCustomObject]@{ Name = "start-llama"; Desc = "llama.cpp: pick model(s), combined or one per GPU" }
     [PSCustomObject]@{ Name = "stop";     Desc = "stop what's running" }
@@ -2942,7 +3058,7 @@ $Script:PaletteCommands = @(
     [PSCustomObject]@{ Name = "quit";     Desc = "exit LLaMesa" }
 )
 
-$Script:ServerDependentCommands = @("start", "start-2nd", "start-big", "start-llama", "start-rad", "stop", "restart", "engine", "health", "logs", "models", "download", "video", "video-stop")
+$Script:ServerDependentCommands = @("start", "start-2nd", "start-tp2", "start-big", "start-llama", "start-rad", "stop", "restart", "engine", "health", "logs", "models", "download", "video", "video-stop")
 
 function Invoke-PaletteCommand {
     param([string]$cmd)
@@ -2959,6 +3075,7 @@ function Invoke-PaletteCommand {
     switch ($cmd) {
         "start"    { Cmd-StartRadSlot -Slot first;  Read-Host "`nPress Enter to continue" | Out-Null }
         "start-2nd" { Cmd-StartRadSlot -Slot second; Read-Host "`nPress Enter to continue" | Out-Null }
+        "start-tp2" { Cmd-StartRadTp2; Read-Host "`nPress Enter to continue" | Out-Null }
         "start-big" { Cmd-StartBig;  Read-Host "`nPress Enter to continue" | Out-Null }
         "start-llama" { Cmd-Start;   Read-Host "`nPress Enter to continue" | Out-Null }
         "stop"     { Cmd-Stop;     Read-Host "`nPress Enter to continue" | Out-Null }

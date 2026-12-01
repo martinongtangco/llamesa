@@ -68,7 +68,22 @@
       "extra_args": ["--gpu-headroom-mib", "1024"],
       "instances": {
         "r9700a": { "gpu": 0, "port": 1234 },
-        "r9700b": { "gpu": 1, "port": 1235 }
+        "r9700b": { "gpu": 1, "port": 1235 },
+        "tp2": {
+          "gpus": [0, 1],
+          "port": 1238,
+          "image": "docker.io/stilldeadcode/radiance:2.2.0",
+          "models_dir": "/var/mnt/games/models-radiance-flash",
+          "default_context": 262144,
+          "max_num_seqs": 8,
+          "kv_cache_dtype": "i8",
+          "gpu_headroom_mib": 96,
+          "placement": "expert_tiered",
+          "host_pool_mib": 14336,
+          "tp_wire": "wht6",
+          "max_num_batched_tokens": 2048,
+          "min_free_ram_mb": 36864
+        }
       }
     }
   }

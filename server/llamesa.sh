@@ -16,10 +16,11 @@ while [[ $_i -lt ${#_args[@]} ]]; do
     if [[ "${_args[$_i]}" == "--gpu" ]]; then
         _i=$(( _i + 1 ))
         _gpu_val="${_args[$_i]:-}"
-        # Accepts v1's numeric IDs / 'all', plus the -dual instance keys (r9700a, r9700b).
-        # Widening this set only adds new accepted values — 0/1/all behavior is unchanged.
-        if [[ "$_gpu_val" != "all" ]] && [[ "$_gpu_val" != "r9700a" ]] && [[ "$_gpu_val" != "r9700b" ]] && ! [[ "$_gpu_val" =~ ^[0-9]+$ ]]; then
-            echo "[ERROR] Invalid GPU ID: $_gpu_val. Use 0, 1, 'all', 'r9700a', or 'r9700b'." >&2
+        # Accepts v1's numeric IDs / 'all', plus instance keys: the -dual keys
+        # (r9700a, r9700b) and any Radiance instance key (tp2, ...). Widening
+        # this set only adds new accepted values — 0/1/all behavior is unchanged.
+        if [[ "$_gpu_val" != "all" ]] && ! [[ "$_gpu_val" =~ ^[0-9]+$ ]] && ! [[ "$_gpu_val" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]]; then
+            echo "[ERROR] Invalid GPU ID: $_gpu_val. Use 0, 1, 'all', 'r9700a', 'r9700b' or a Radiance instance key." >&2
             exit 1
         fi
         GPU_ID="$_gpu_val"
@@ -736,6 +737,13 @@ cmd_start() {
 
     if [[ -z "$model_name" ]]; then
         error "Model name required. Use --model <name>"
+    fi
+
+    # A Radiance instance on this GPU (a per-GPU one, or the two-GPU one, which
+    # listens on its own port and would slip past the port checks) holds its VRAM.
+    local rad_on
+    if rad_on=$(rad_instance_on_gpu "$GPU_ID"); then
+        error "Radiance ${rad_on} is running on GPU ${GPU_ID}. Run 'stop-rad --gpu ${rad_on}' first."
     fi
 
     # Check if server is already running
@@ -1816,6 +1824,13 @@ cmd_start_dual() {
         error "Both --model-r9700a and --model-r9700b are required"
     fi
 
+    local rad_on rg
+    for rg in 0 1; do
+        if rad_on=$(rad_instance_on_gpu "$rg"); then
+            error "Radiance ${rad_on} is running on GPU ${rg}. Run 'stop-rad --gpu ${rad_on}' first."
+        fi
+    done
+
     if [[ -f "$DUAL_R9700A_PID_FILE" ]] && kill -0 "$(cat "$DUAL_R9700A_PID_FILE")" 2>/dev/null; then
         warn "r9700a dual instance is already running. Stopping it first."
         _stop_dual_instance "r9700a" "$R9700A_PORT"
@@ -1994,11 +2009,27 @@ cmd_logs_dual() {
 # r9700b). Without --gpu every configured instance is targeted; --gpu r9700a
 # (or the GPU index) targets one. A config without "instances" behaves as a
 # single instance r9700a on radiance.gpu / radiance.port.
+#
+# Multi-GPU (tensor-parallel) instances: an instance with "gpus": [0, 1]
+# instead of "gpu" runs one Radiance process across those GPUs (tp = the GPU
+# count unless the instance sets tp). It is for models too big for one card,
+# such as an MoE whose experts are tiered between VRAM and a pinned host pool.
+# Such an instance is never part of the default target set: start-rad and
+# restart-rad without --gpu touch only the one-GPU instances, and it starts only
+# with --gpu <key>. stop-rad / status-rad without --gpu cover every instance.
+# A GPU holds one server at a time, so it refuses to start while a one-GPU
+# instance, the video server or a llama.cpp server holds any of its GPUs, and
+# they refuse while it runs. It needs a 2.x image (the YAML config). It may set
+# its own models_dir, default_context, max_num_seqs, kv_cache_dtype,
+# speculative, gpu_headroom_mib, image, served_model_name, placement,
+# host_pool_mib, tp_wire, max_num_batched_tokens, prefix_cache_mib and
+# min_free_ram_mb; anything unset falls back to the radiance block.
 
 # Populates RAD_IMAGE, RAD_MODELS_DIR, RAD_NAME (container prefix),
 # RAD_SERVED_BASE, RAD_DEFAULT_CTX (context used when --ctx is not given, falls
 # back to the top-level default_context), RAD_SEQS, RAD_KV_DTYPE, RAD_SPEC, RAD_TP, RAD_EXTRA, RAD_HOST,
-# RAD_KEYS and the RAD_INST_GPU / RAD_INST_PORT maps.
+# RAD_KEYS and the RAD_INST_GPU (first GPU) / RAD_INST_GPUS (space-separated
+# list) / RAD_INST_TP / RAD_INST_PORT maps.
 read_radiance_config() {
     check_config
     local has_rad
@@ -2024,57 +2055,126 @@ read_radiance_config() {
     if [[ -z "$RAD_HEADROOM" ]]; then
         RAD_HEADROOM=$(jq -r '(.radiance.extra_args // []) as $a | ($a | index("--gpu-headroom-mib")) as $i | if $i == null then empty else $a[$i+1] end' "$CONFIG_FILE")
     fi
+    # The top-level tp applies to the one-GPU instances. Multi-GPU serving is
+    # set per instance ("gpus": [0, 1]), see the header comment.
     if [[ "$RAD_TP" != "1" ]]; then
-        error "radiance.tp=${RAD_TP}: multi-GPU Radiance wedges on 2x R9700 (upstream issues #356/#409/#415, see docs/radiance-evaluation.md). -rad runs one TP1 instance per GPU; set tp to 1."
+        error "radiance.tp=${RAD_TP}: the per-GPU instances run TP1. For one server across both GPUs, add an instance with \"gpus\": [0, 1] (see docs/radiance-evaluation.md)."
     fi
 
     RAD_KEYS=()
     declare -gA RAD_INST_GPU=()
+    declare -gA RAD_INST_GPUS=()
+    declare -gA RAD_INST_TP=()
     declare -gA RAD_INST_PORT=()
-    local n k
+    local n k g
     n=$(jq -r '(.radiance.instances // {}) | length' "$CONFIG_FILE")
     if [[ "$n" -gt 0 ]]; then
         while IFS= read -r k; do
             [[ -z "$k" ]] && continue
             RAD_KEYS+=("$k")
-            RAD_INST_GPU[$k]=$(jq -r --arg k "$k" '.radiance.instances[$k].gpu // 0' "$CONFIG_FILE")
+            RAD_INST_GPUS[$k]=$(jq -r --arg k "$k" '.radiance.instances[$k] | (.gpus // [.gpu // 0]) | map(tostring) | join(" ")' "$CONFIG_FILE")
+            RAD_INST_GPU[$k]="${RAD_INST_GPUS[$k]%% *}"
+            RAD_INST_TP[$k]=$(jq -r --arg k "$k" '.radiance.instances[$k] | .tp // ((.gpus // [0]) | length)' "$CONFIG_FILE")
             RAD_INST_PORT[$k]=$(jq -r --arg k "$k" '.radiance.instances[$k].port // empty' "$CONFIG_FILE")
         done < <(jq -r '.radiance.instances | keys_unsorted[]' "$CONFIG_FILE")
     else
         RAD_KEYS=(r9700a)
         RAD_INST_GPU[r9700a]=$(jq -r '.radiance.gpu // 0' "$CONFIG_FILE")
+        RAD_INST_GPUS[r9700a]="${RAD_INST_GPU[r9700a]}"
+        RAD_INST_TP[r9700a]=1
         RAD_INST_PORT[r9700a]=$(jq -r '.radiance.port // 1237' "$CONFIG_FILE")
     fi
     for k in "${RAD_KEYS[@]}"; do
         [[ "${RAD_INST_PORT[$k]}" =~ ^[0-9]+$ ]] || error "radiance.instances.${k}.port must be a number"
-        [[ "${RAD_INST_GPU[$k]}" =~ ^[0-9]+$ ]] || error "radiance.instances.${k}.gpu must be a number"
+        for g in ${RAD_INST_GPUS[$k]}; do
+            [[ "$g" =~ ^[0-9]+$ ]] || error "radiance.instances.${k}: GPU indices must be numbers"
+        done
+        [[ -n "${RAD_INST_GPUS[$k]}" ]] || error "radiance.instances.${k}.gpus is empty"
+        [[ "${RAD_INST_TP[$k]}" =~ ^[0-9]+$ ]] || error "radiance.instances.${k}.tp must be a number"
     done
 }
 
+# True when instance KEY spans more than one GPU.
+rad_is_multi() { [[ "${RAD_INST_GPUS[$1]}" == *" "* ]]; }
+
+# Per-instance setting: radiance.instances[KEY][OPT], else the radiance-block
+# value (or DEFAULT when that is unset too). OPT is the config key name.
+rad_inst_opt() {
+    local key="$1" opt="$2" def="${3:-}"
+    jq -r --arg k "$key" --arg o "$opt" --arg d "$def" \
+        '(.radiance.instances[$k][$o] // .radiance[$o]) as $v | if $v == null then $d else ($v | tostring) end' "$CONFIG_FILE"
+}
+
+# Instance-only setting (no fallback to the radiance block): for keys that only
+# make sense on a multi-GPU instance (placement, host_pool_mib, ...).
+rad_inst_own() {
+    jq -r --arg k "$1" --arg o "$2" '.radiance.instances[$k][$o] // empty | tostring' "$CONFIG_FILE"
+}
+
+# True when instances A and B share a GPU.
+rad_share_gpu() {
+    local a="$1" b="$2" x y
+    for x in ${RAD_INST_GPUS[$a]}; do
+        for y in ${RAD_INST_GPUS[$b]}; do [[ "$x" == "$y" ]] && return 0; done
+    done
+    return 1
+}
+
 # Fills RAD_SEL with the instance keys the command targets (see header comment).
+# MODE "all" (status, stop) includes multi-GPU instances when no --gpu is
+# given; the default (start, restart) takes only the one-GPU instances.
 select_rad_instances() {
+    local mode="${1:-start}"
     RAD_SEL=()
     local k
     if [[ -z "${GPU_ARG_GIVEN:-}" || "$GPU_ID" == "all" ]]; then
-        RAD_SEL=("${RAD_KEYS[@]}")
+        for k in "${RAD_KEYS[@]}"; do
+            if [[ "$mode" == "all" ]] || ! rad_is_multi "$k"; then RAD_SEL+=("$k"); fi
+        done
         return 0
     fi
     for k in "${RAD_KEYS[@]}"; do
-        if [[ "$GPU_ID" == "$k" || "$GPU_ID" == "${RAD_INST_GPU[$k]}" ]]; then
-            RAD_SEL=("$k")
-            return 0
-        fi
+        if [[ "$GPU_ID" == "$k" ]]; then RAD_SEL=("$k"); return 0; fi
+    done
+    # A bare GPU index selects the one-GPU instance on that GPU.
+    for k in "${RAD_KEYS[@]}"; do
+        if ! rad_is_multi "$k" && [[ "$GPU_ID" == "${RAD_INST_GPU[$k]}" ]]; then RAD_SEL=("$k"); return 0; fi
     done
     error "No Radiance instance matches --gpu ${GPU_ID} (configured: ${RAD_KEYS[*]})"
+}
+
+# The running Radiance instance (key) that holds GPU index $1, or nothing.
+# Reads the config directly so the llama.cpp commands can call it without
+# read_radiance_config (which errors on a server without a radiance block).
+rad_instance_on_gpu() {
+    local gpu="$1" prefix key gl
+    [[ -f "$CONFIG_FILE" ]] || return 1
+    jq -e '.radiance.instances' "$CONFIG_FILE" >/dev/null 2>&1 || return 1
+    prefix=$(jq -r '.radiance.container_name // "llamesa-radiance"' "$CONFIG_FILE")
+    while IFS=$'\t' read -r key gl; do
+        [[ -z "$key" ]] && continue
+        [[ " $gl " == *" $gpu "* ]] || continue
+        if [[ "$(timeout 20 podman inspect -f '{{.State.Running}}' "${prefix}-${key}" 2>/dev/null || true)" == "true" ]]; then
+            echo "$key"; return 0
+        fi
+    done < <(jq -r '.radiance.instances | to_entries[] | "\(.key)\t\((.value.gpus // [.value.gpu // 0]) | map(tostring) | join(" "))"' "$CONFIG_FILE" 2>/dev/null)
+    return 1
 }
 
 rad_container()    { echo "${RAD_NAME}-$1"; }
 rad_log_file()     { echo "${LLAMESA_DIR}/rad-$1.log"; }
 rad_session_file() { echo "${LLAMESA_DIR}/rad_session_$1.json"; }
 
-# Served model name: <base>-<a|b>, base defaults to the model name.
+# Served model name: <base>-<a|b>, base defaults to the model name. A
+# multi-GPU instance serves a different model from the per-GPU ones, so it
+# uses its own served_model_name, else the model name, with no suffix.
 rad_served_name() {
     local key="$1" model="$2" base suffix
+    if rad_is_multi "$key"; then
+        base=$(rad_inst_own "$key" served_model_name)
+        echo "${base:-$model}"
+        return 0
+    fi
     base="${RAD_SERVED_BASE:-$model}"
     suffix="${key#r9700}"
     echo "${base}-${suffix}"
@@ -2082,9 +2182,20 @@ rad_served_name() {
 
 # Image for a model: radiance.model_images[<model>] when set, else radiance.image.
 # Lets one file stay on an older engine (2.x refuses MXFP4/FP8 .rad files, so
-# those map to 1.17.0) while the rest use the default.
+# those map to 1.17.0) while the rest use the default. An instance's own
+# "image" wins over both.
 rad_image_for() {
-    jq -r --arg m "$1" --arg d "$RAD_IMAGE" '.radiance.model_images[$m] // $d' "$CONFIG_FILE"
+    local model="$1" key="${2:-}" own=""
+    [[ -n "$key" ]] && own=$(rad_inst_own "$key" image)
+    if [[ -n "$own" ]]; then echo "$own"; return 0; fi
+    jq -r --arg m "$model" --arg d "$RAD_IMAGE" '.radiance.model_images[$m] // $d' "$CONFIG_FILE"
+}
+
+# Models directory for an instance: its own models_dir, else radiance.models_dir.
+rad_models_dir() {
+    local own
+    own=$(rad_inst_own "$1" models_dir)
+    echo "${own:-$RAD_MODELS_DIR}"
 }
 
 # Major version from an image tag (…/radiance:2.2.0 -> 2). A tag that is not a
@@ -2096,35 +2207,55 @@ rad_image_major() {
 }
 
 # Write the 2.x YAML for one instance. Radiance 2.0 dropped every CLI flag;
-# a process is configured only by --config FILE. The container sees one GPU
-# (ROCR_VISIBLE_DEVICES), so cards is always [0]. The served name is the
+# a process is configured only by --config FILE. The container sees only the
+# instance's GPUs (ROCR_VISIBLE_DEVICES), so cards are numbered from 0 there:
+# [0] for a one-GPU instance, [0, 1] for a two-GPU one. The served name is the
 # model key; the base name and the file name are aliases, so clients that send
 # either keep working (2.x routes requests by model name, 1.x ignored it).
 _write_rad_yaml() {
-    local out="$1" served="$2" model_name="$3" model_file="$4" ctx="$5" seqs="$6" thinking="$7" port="$8"
-    local kv="$RAD_KV_DTYPE" base="${RAD_SERVED_BASE:-$model_name}"
+    local out="$1" served="$2" model_name="$3" model_file="$4" ctx="$5" seqs="$6" thinking="$7" port="$8" key="$9"
+    local kv base headroom spec tp ncards cards="" i
+    kv=$(rad_inst_opt "$key" kv_cache_dtype "$RAD_KV_DTYPE")
+    headroom=$(rad_inst_opt "$key" gpu_headroom_mib "$RAD_HEADROOM")
+    spec=$(rad_inst_spec "$key")
+    tp="${RAD_INST_TP[$key]}"
     # 1.x "fp8" KV is "i8" in 2.x for Qwen (2.x fp8 is the GLM latent cache).
     [[ "$kv" == "fp8" ]] && kv="i8"
+    ncards=$(wc -w <<< "${RAD_INST_GPUS[$key]}")
+    for (( i = 0; i < ncards; i++ )); do cards+="${cards:+, }${i}"; done
     local -a aliases=()
-    [[ "$base" != "$served" ]] && aliases+=("\"${base}\"")
-    [[ "$model_name" != "$served" && "$model_name" != "$base" ]] && aliases+=("\"${model_name}\"")
-    # The other instances' served names too (qwen3.8-27b-b on the first GPU's
-    # port, and so on): an agent pointed at the "wrong" port still gets served,
-    # as it did on 1.x.
-    local ok other
-    for ok in "${RAD_KEYS[@]}"; do
-        other=$(rad_served_name "$ok" "$model_name")
-        [[ "$other" != "$served" && "$other" != "$base" && "$other" != "$model_name" ]] && aliases+=("\"${other}\"")
-    done
+    if rad_is_multi "$key"; then
+        base="$served"
+        [[ "$model_name" != "$served" ]] && aliases+=("\"${model_name}\"")
+    else
+        base="${RAD_SERVED_BASE:-$model_name}"
+        [[ "$base" != "$served" ]] && aliases+=("\"${base}\"")
+        [[ "$model_name" != "$served" && "$model_name" != "$base" ]] && aliases+=("\"${model_name}\"")
+        # The other one-GPU instances' served names too (qwen3.8-27b-b on the
+        # first GPU's port, and so on): an agent pointed at the "wrong" port
+        # still gets served, as it did on 1.x.
+        local ok other
+        for ok in "${RAD_KEYS[@]}"; do
+            rad_is_multi "$ok" && continue
+            other=$(rad_served_name "$ok" "$model_name")
+            [[ "$other" != "$served" && "$other" != "$base" && "$other" != "$model_name" ]] && aliases+=("\"${other}\"")
+        done
+    fi
+    local placement host_pool tp_wire batched prefix_cache
+    placement=$(rad_inst_own "$key" placement)
+    host_pool=$(rad_inst_own "$key" host_pool_mib)
+    tp_wire=$(rad_inst_own "$key" tp_wire)
+    batched=$(rad_inst_own "$key" max_num_batched_tokens)
+    prefix_cache=$(rad_inst_own "$key" prefix_cache_mib)
     {
         echo "# written by llamesa.sh start-rad; regenerated on every start"
         echo "server:"
         echo "  host: ${RAD_HOST}"
         echo "  port: ${port}"
-        echo "cards: [0]"
-        if [[ -n "$RAD_HEADROOM" ]]; then
+        echo "cards: [${cards}]"
+        if [[ -n "$headroom" ]]; then
             echo "memory:"
-            echo "  gpu-headroom-mib: ${RAD_HEADROOM}"
+            echo "  gpu-headroom-mib: ${headroom}"
         fi
         echo "models:"
         echo "  \"${served}\":"
@@ -2133,14 +2264,28 @@ _write_rad_yaml() {
             echo "    aliases: [${aliases[*]}]"
         fi
         echo "    model: /models/$(basename "$model_file")"
-        echo "    tp: ${RAD_TP}"
+        echo "    tp: ${tp}"
+        [[ -n "$tp_wire" ]]      && echo "    tp-wire: ${tp_wire}"
+        [[ -n "$placement" ]]    && echo "    placement: ${placement}"
+        [[ -n "$host_pool" ]]    && echo "    host-pool-mib: ${host_pool}"
+        [[ -n "$batched" ]]      && echo "    max-num-batched-tokens: ${batched}"
+        [[ -n "$prefix_cache" ]] && echo "    prefix-cache-mib: ${prefix_cache}"
         echo "    max-model-len: ${ctx}"
         echo "    kv-cache-dtype: ${kv}"
         echo "    max-num-seqs: ${seqs}"
-        [[ "$RAD_SPEC" == "false" ]] && echo "    num-speculative-tokens: 0"
+        [[ "$spec" == "false" ]] && echo "    num-speculative-tokens: 0"
         [[ "$thinking" == "false" ]] && echo "    chat-template-kwargs: '{\"enable_thinking\": false}'"
         true
     } > "$out"
+}
+
+# "false" when the instance (or the radiance block) turns speculation off.
+# Read apart from rad_inst_opt: jq's // treats false as unset.
+rad_inst_spec() {
+    jq -r --arg k "$1" '
+        if ((.radiance.instances[$k] // {}) | has("speculative")) then
+            (if .radiance.instances[$k].speculative == false then "false" else "true" end)
+        elif .radiance.speculative == false then "false" else "true" end' "$CONFIG_FILE"
 }
 
 is_rad_running() {
@@ -2185,9 +2330,17 @@ _rad_gpu_vram_used_mib() {
     echo $(( b / 1048576 ))
 }
 
+# Without --gpu: radiance.models_dir. With --gpu <key>: that instance's
+# models_dir and default_context (a multi-GPU instance usually has its own).
 cmd_list_models_rad() {
     read_radiance_config
-    [[ -d "$RAD_MODELS_DIR" ]] || error "Radiance models directory not found: ${RAD_MODELS_DIR}"
+    local dir="$RAD_MODELS_DIR" dctx="$RAD_DEFAULT_CTX"
+    if [[ -n "${GPU_ARG_GIVEN:-}" && "$GPU_ID" != "all" ]]; then
+        select_rad_instances
+        dir=$(rad_models_dir "${RAD_SEL[0]}")
+        dctx=$(rad_inst_opt "${RAD_SEL[0]}" default_context "$RAD_DEFAULT_CTX")
+    fi
+    [[ -d "$dir" ]] || error "Radiance models directory not found: ${dir}"
     local -a entries=()
     local f
     while IFS= read -r f; do
@@ -2196,8 +2349,8 @@ cmd_list_models_rad() {
         name=$(basename "$f" .rad)
         size=$(stat -c%s "$f" 2>/dev/null || echo 0)
         # The vision tower lives inside the .rad container, so there is no separate mmproj.
-        entries+=("{\"name\":\"${name}\",\"path\":\"${f}\",\"size_bytes\":${size},\"has_mmproj\":false,\"mmproj_path\":\"\",\"backend\":\"radiance\",\"context_length\":${RAD_DEFAULT_CTX:-null}}")
-    done < <(find "$RAD_MODELS_DIR" -maxdepth 2 -name "*.rad" -type f 2>/dev/null | sort)
+        entries+=("{\"name\":\"${name}\",\"path\":\"${f}\",\"size_bytes\":${size},\"has_mmproj\":false,\"mmproj_path\":\"\",\"backend\":\"radiance\",\"context_length\":${dctx:-null}}")
+    done < <(find "$dir" -maxdepth 2 -name "*.rad" -type f 2>/dev/null | sort)
     if [[ ${#entries[@]} -eq 0 ]]; then
         echo "[]"
     else
@@ -2220,14 +2373,20 @@ _stop_rad_instance() {
 # Launch one instance container (does not wait for readiness).
 _launch_rad_instance() {
     local key="$1" model_file="$2" model_name="$3" ctx="$4" seqs="$5" thinking="$6"
-    local port="${RAD_INST_PORT[$key]}" gpu="${RAD_INST_GPU[$key]}" cname served model_dir logf
+    local port="${RAD_INST_PORT[$key]}" gpu cname served model_dir logf
+    # ROCR_VISIBLE_DEVICES takes a comma list: "0" or "0,1".
+    gpu=$(tr ' ' ',' <<< "${RAD_INST_GPUS[$key]}")
     cname=$(rad_container "$key")
     served=$(rad_served_name "$key" "$model_name")
     model_dir=$(dirname "$model_file")
     logf=$(rad_log_file "$key")
     local image major
-    image=$(rad_image_for "$model_name")
+    image=$(rad_image_for "$model_name" "$key")
     major=$(rad_image_major "$image")
+    if rad_is_multi "$key" && [[ "$major" -lt 2 ]]; then
+        warn "Radiance ${key} spans GPUs ${gpu} and needs a 2.x image (the YAML config); ${image} is ${major}.x."
+        return 1
+    fi
     local -a run_opts=(--network host --init --ulimit memlock=-1
         --device /dev/kfd --device /dev/dri
         --security-opt seccomp=unconfined --security-opt label=disable --group-add keep-groups
@@ -2236,7 +2395,7 @@ _launch_rad_instance() {
 
     if [[ "$major" -ge 2 ]]; then
         local yaml; yaml="${LLAMESA_DIR}/rad-${key}.yaml"
-        _write_rad_yaml "$yaml" "$served" "$model_name" "$model_file" "$ctx" "$seqs" "$thinking" "$port"
+        _write_rad_yaml "$yaml" "$served" "$model_name" "$model_file" "$ctx" "$seqs" "$thinking" "$port" "$key"
         # extra_args are 1.x CLI flags; 2.x has none. Only the headroom carries
         # over (RAD_HEADROOM). Say so when anything else would be dropped.
         local rest="${RAD_EXTRA/--gpu-headroom-mib ${RAD_HEADROOM}/}"
@@ -2289,7 +2448,15 @@ cmd_start_rad() {
     read_radiance_config
     select_rad_instances
 
-    local model_name="" thinking="$DEFAULT_THINKING" ctx="${RAD_DEFAULT_CTX:-$DEFAULT_CTX}" seqs="$RAD_SEQS"
+    # A multi-GPU instance starts on its own (--gpu <key>), never beside the
+    # per-GPU ones, so its own defaults apply to the whole command.
+    local first="${RAD_SEL[0]:-}"
+    local def_ctx="${RAD_DEFAULT_CTX:-$DEFAULT_CTX}" def_seqs="$RAD_SEQS"
+    if [[ -n "$first" ]] && rad_is_multi "$first"; then
+        def_ctx=$(rad_inst_opt "$first" default_context "$def_ctx")
+        def_seqs=$(rad_inst_opt "$first" max_num_seqs "$def_seqs")
+    fi
+    local model_name="" thinking="$DEFAULT_THINKING" ctx="$def_ctx" seqs="$def_seqs"
     local like="" t_set="" c_set="" p_set=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -2315,7 +2482,7 @@ cmd_start_rad() {
         [[ -n "$c_set" ]] || ctx=$(jq -r '.ctx // empty' "$lsf")
         [[ -n "$t_set" ]] || thinking=$(jq -r '.thinking // false' "$lsf")
         [[ -n "$p_set" ]] || seqs=$(jq -r '.parallel // 8' "$lsf")
-        [[ -n "$ctx" ]] || ctx="${RAD_DEFAULT_CTX:-$DEFAULT_CTX}"
+        [[ -n "$ctx" ]] || ctx="$def_ctx"
     fi
     case "$thinking" in
         on|yes|1|true)  thinking="true" ;;
@@ -2334,17 +2501,29 @@ cmd_start_rad() {
     fi
     [[ "$seqs" =~ ^[0-9]+$ ]] || error "--parallel must be a number"
 
-    local model_file="${RAD_MODELS_DIR}/${model_name}.rad"
+    [[ ${#RAD_SEL[@]} -gt 0 ]] || error "No Radiance instance to start (a multi-GPU instance needs --gpu <key>)."
+    local mdir; mdir=$(rad_models_dir "$first")
+    local model_file="${mdir}/${model_name}.rad"
     if [[ ! -f "$model_file" ]]; then
-        model_file=$(find "$RAD_MODELS_DIR" -maxdepth 2 -name "${model_name}.rad" -type f 2>/dev/null | head -1 || true)
+        model_file=$(find "$mdir" -maxdepth 2 -name "${model_name}.rad" -type f 2>/dev/null | head -1 || true)
     fi
-    [[ -f "$model_file" ]] || error "Radiance model not found: ${model_name}. Run 'list-models-rad'."
+    [[ -f "$model_file" ]] || error "Radiance model not found: ${model_name} in ${mdir}. Run 'list-models-rad$(rad_is_multi "$first" && echo " --gpu ${first}")'."
 
-    local key
+    local key g other
     for key in "${RAD_SEL[@]}"; do
-        if gen_holds_gpu "${RAD_INST_GPU[$key]}"; then
-            error "The video server is running on GPU ${RAD_INST_GPU[$key]} (instance ${key}). Run 'stop-gen' first."
-        fi
+        # Another instance on any of this one's GPUs (the two-GPU instance
+        # against a per-GPU one, or the reverse) holds that VRAM.
+        for other in "${RAD_KEYS[@]}"; do
+            [[ "$other" == "$key" ]] && continue
+            if rad_share_gpu "$key" "$other" && is_rad_running "$other"; then
+                error "Radiance ${other} is running on GPU(s) ${RAD_INST_GPUS[$other]}, which ${key} needs. Run 'stop-rad --gpu ${other}' first."
+            fi
+        done
+        for g in ${RAD_INST_GPUS[$key]}; do
+            if gen_holds_gpu "$g"; then
+                error "The video server is running on GPU ${g} (instance ${key}). Run 'stop-gen' first."
+            fi
+        done
         if is_rad_running "$key"; then
             warn "Radiance ${key} is already running; replacing it."
             _stop_rad_instance "$key"
@@ -2366,21 +2545,34 @@ cmd_start_rad() {
     # deciding something else holds it.
     local used_mib w
     for key in "${RAD_SEL[@]}"; do
-        used_mib=$(_rad_gpu_vram_used_mib "${RAD_INST_GPU[$key]}")
-        for (( w = 0; w < 15 && used_mib > 2048; w++ )); do
-            sleep 2
-            used_mib=$(_rad_gpu_vram_used_mib "${RAD_INST_GPU[$key]}")
+        for g in ${RAD_INST_GPUS[$key]}; do
+            used_mib=$(_rad_gpu_vram_used_mib "$g")
+            for (( w = 0; w < 15 && used_mib > 2048; w++ )); do
+                sleep 2
+                used_mib=$(_rad_gpu_vram_used_mib "$g")
+            done
+            if [[ "$used_mib" -gt 2048 ]]; then
+                error "GPU ${g} (instance ${key}) already has ${used_mib} MiB of VRAM in use by another process. Stop the server using it first."
+            fi
         done
-        if [[ "$used_mib" -gt 2048 ]]; then
-            error "GPU ${key} already has ${used_mib} MiB of VRAM in use by another process. Stop the server using it first."
-        fi
     done
 
-    # Each instance pins roughly 10-12 GiB of host memory (checkpoint slots,
-    # embeddings) on top of the page-cached model file.
-    check_ram_safety "$model_file" "" "start-rad"
-    local need_mb=$(( ${#RAD_SEL[@]} * 12288 + 4096 )) avail_mb
+    local need_mb avail_mb
     avail_mb=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}')
+    if rad_is_multi "$first"; then
+        # A multi-GPU instance usually serves a model larger than RAM: it tiers
+        # experts between VRAM, the pinned host pool and the file on disk, so
+        # the whole-file check_ram_safety guard does not apply. Radiance pins
+        # host_pool_mib plus the embedding, checkpoint slots and arenas up front
+        # (about 22 GB for the 113 GiB Flash-Next with a 14 GiB pool).
+        need_mb=$(rad_inst_own "$first" min_free_ram_mb)
+        need_mb="${need_mb:-36864}"
+    else
+        # Each instance pins roughly 10-12 GiB of host memory (checkpoint slots,
+        # embeddings) on top of the page-cached model file.
+        check_ram_safety "$model_file" "" "start-rad"
+        need_mb=$(( ${#RAD_SEL[@]} * 12288 + 4096 ))
+    fi
     if [[ -n "$avail_mb" ]] && [[ "$avail_mb" -lt "$need_mb" ]]; then
         error "start-rad: only ${avail_mb}MB RAM available, ${#RAD_SEL[@]} instance(s) need about ${need_mb}MB of pinned host memory. Stop other servers first."
     fi
@@ -2421,8 +2613,10 @@ cmd_start_rad() {
   "thinking": ${thinking},
   "ctx": ${ctx},
   "parallel": ${seqs},
-  "speculative": ${RAD_SPEC},
-  "image": "$(rad_image_for "$model_name")"
+  "speculative": $(rad_inst_spec "$key"),
+  "gpus": [$(tr ' ' ',' <<< "${RAD_INST_GPUS[$key]}")],
+  "tp": ${RAD_INST_TP[$key]},
+  "image": "$(rad_image_for "$model_name" "$key")"
 }
 EOF
             done
@@ -2439,7 +2633,7 @@ EOF
 
 cmd_stop_rad() {
     read_radiance_config
-    select_rad_instances
+    select_rad_instances all
     local key any=false
     for key in "${RAD_SEL[@]}"; do
         if is_rad_running "$key"; then any=true; fi
@@ -2474,9 +2668,10 @@ cmd_restart_rad() {
     done
 }
 
-# JSON for one instance. Devices lists only the GPU this instance runs on.
+# JSON for one instance. Devices lists the GPU(s) this instance runs on; gpus
+# and tp say whether it is a per-GPU instance or spans several.
 _status_rad_instance() {
-    local key="$1" port="${RAD_INST_PORT[$1]}" gpu="${RAD_INST_GPU[$1]}"
+    local key="$1" port="${RAD_INST_PORT[$1]}" gpu
     local running=false model="null" served="null" ctx=0 thinking=false uptime="null"
     local sf; sf=$(rad_session_file "$key")
     if is_rad_running "$key"; then
@@ -2497,8 +2692,9 @@ _status_rad_instance() {
         fi
     fi
 
-    local device_json="[]"
-    if jq -e --argjson id "$gpu" '.gpus[]? | select(.id == $id)' "$CONFIG_FILE" >/dev/null 2>&1; then
+    local -a devs=()
+    for gpu in ${RAD_INST_GPUS[$key]}; do
+        jq -e --argjson id "$gpu" '.gpus[]? | select(.id == $id)' "$CONFIG_FILE" >/dev/null 2>&1 || continue
         get_gpu_config "$gpu"
         local dp="/sys/class/drm/card${GPU_DRM_CARD}/device" vu=0 vt=0 vb=0
         if [[ -d "$dp" ]]; then
@@ -2506,16 +2702,20 @@ _status_rad_instance() {
             vt=$(cat "${dp}/mem_info_vram_total" 2>/dev/null || echo 0)
             vb=$(cat "${dp}/gpu_busy_percent" 2>/dev/null || echo 0)
         fi
-        device_json="[{\"id\":\"$(echo "$GPU_NAME" | tr '[:upper:]' '[:lower:]')\",\"vram_used_bytes\":${vu},\"vram_total_bytes\":${vt},\"gpu_busy_percent\":${vb}}]"
-    fi
+        devs+=("{\"id\":\"$(echo "$GPU_NAME" | tr '[:upper:]' '[:lower:]')\",\"vram_used_bytes\":${vu},\"vram_total_bytes\":${vt},\"gpu_busy_percent\":${vb}}")
+    done
+    local device_json
+    device_json="[$(IFS=,; echo "${devs[*]}")]"
+    local gpus_json
+    gpus_json="[$(tr ' ' ',' <<< "${RAD_INST_GPUS[$key]}")]"
 
     local cpu_percent ram_used ram_total
     cpu_percent=$(top -bn1 2>/dev/null | grep "Cpu(s)" | awk '{print $2}' | cut -d'%' -f1 || echo "0")
     ram_used=$(free -m 2>/dev/null | awk '/^Mem:/{print $3}' || echo "0")
     ram_total=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}' || echo "0")
 
-    printf '{"gpu_id":"%s","running":%s,"model":%s,"name":%s,"backend":"radiance","ctx":%s,"port":%s,"uptime":%s,"devices":%s,"thinking":%s,"cpu_percent":%s,"ram_used_mb":%s,"ram_total_mb":%s}' \
-        "$key" "$running" "$model" "$served" "${ctx:-0}" "$port" "$uptime" "$device_json" "$thinking" \
+    printf '{"gpu_id":"%s","running":%s,"model":%s,"name":%s,"backend":"radiance","ctx":%s,"port":%s,"uptime":%s,"devices":%s,"gpus":%s,"tp":%s,"thinking":%s,"cpu_percent":%s,"ram_used_mb":%s,"ram_total_mb":%s}' \
+        "$key" "$running" "$model" "$served" "${ctx:-0}" "$port" "$uptime" "$device_json" "$gpus_json" "${RAD_INST_TP[$key]}" "$thinking" \
         "${cpu_percent:-0}" "${ram_used:-0}" "${ram_total:-0}"
 }
 
@@ -2523,7 +2723,7 @@ _status_rad_instance() {
 # an array of objects otherwise — the same convention status-dual uses.
 cmd_status_rad() {
     read_radiance_config
-    select_rad_instances
+    select_rad_instances all
     local -a parts=()
     local key
     for key in "${RAD_SEL[@]}"; do
@@ -2637,7 +2837,7 @@ cmd_start_gen() {
     # A chat instance on that GPU, or -big on both, holds the VRAM.
     local k
     for k in "${RAD_KEYS[@]}"; do
-        if [[ "${RAD_INST_GPU[$k]}" == "$gpu" ]] && is_rad_running "$k"; then
+        if [[ " ${RAD_INST_GPUS[$k]} " == *" ${gpu} "* ]] && is_rad_running "$k"; then
             error "Radiance chat instance ${k} is running on GPU ${gpu}. Run 'stop-rad --gpu ${k}' first."
         fi
     done
@@ -2817,15 +3017,17 @@ Commands:
     --gpu <r9700a|r9700b>  Required — no combined-tail mode
     Requires a dual_gpu block (with r9700a and r9700b) in config.json — see docs/dual-gpu.md
 
-  list-models-rad  List Radiance (.rad) models as JSON
+  list-models-rad  List Radiance (.rad) models as JSON (--gpu <key>: that instance's models_dir)
   start-rad   Start Radiance (one TP1 container per GPU, same model on each; opt-in)
     --model <name>      Model name from list-models-rad (required)
     --thinking <bool>   Enable thinking mode (default: ${DEFAULT_THINKING:-true})
     --ctx <n>           Context size (default: radiance.default_context, else ${DEFAULT_CTX:-131072})
     --parallel <n>      Max concurrent sequences per instance (default: radiance.max_num_seqs)
-    --gpu <r9700a|r9700b|0|1>  One instance only (default: every configured instance)
+    --gpu <r9700a|r9700b|0|1>  One instance only (default: every per-GPU instance)
+    --gpu <tp2>         A multi-GPU instance ("gpus": [0, 1]): one server across both GPUs,
+                        tensor-parallel; only ever started by its key
     --like <r9700a|r9700b>     Copy model, context, thinking and parallel from that instance's remembered session
-  stop-rad    Stop Radiance instance(s) (--gpu scopes to one)
+  stop-rad    Stop Radiance instance(s) (--gpu scopes to one; default: every instance)
   restart-rad Restart instance(s) with their remembered settings (--gpu scopes to one)
   status-rad  Radiance status as JSON (one object, or an array for several instances)
   logs-rad    Stream one instance's logs (--gpu required when several are configured)

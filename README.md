@@ -98,6 +98,7 @@ chat box unless you're running a command with it.
 | Command | What it does |
 |---------|-------------|
 | `/start` | Start server — pick 1 model (loads across all GPUs) or one per GPU, thinking mode, context size |
+| `/start-tp2` | Radiance across both GPUs as one tensor-parallel server (for MoE models too big for one card); needs a `radiance.instances` entry with `"gpus": [0, 1]`, see [docs/radiance-evaluation.md](docs/radiance-evaluation.md) |
 | `/stop` | Stop what's running — no prompt if only one thing is loaded |
 | `/restart` | Stop + start with the same settings |
 | `/health` | Ping `/health` and `/v1/models` endpoints |
