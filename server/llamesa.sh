@@ -105,6 +105,7 @@ read_config() {
     DEFAULT_CTX=$(jq -r '.default_context // 131072' "$CONFIG_FILE")
     DEFAULT_GPU_LAYERS=$(jq -r '.default_gpu_layers // 99' "$CONFIG_FILE")
     DEFAULT_THINKING=$(jq -r '.default_thinking // true' "$CONFIG_FILE")
+    read_perf_config
 
 
     # Backward compat: if gpus array exists, use GPU-specific port; otherwise fall back to legacy port field
@@ -211,6 +212,115 @@ read_base_config() {
     DEFAULT_CTX=$(jq -r '.default_context // 131072' "$CONFIG_FILE")
     DEFAULT_GPU_LAYERS=$(jq -r '.default_gpu_layers // 99' "$CONFIG_FILE")
     DEFAULT_THINKING=$(jq -r '.default_thinking // true' "$CONFIG_FILE")
+    read_perf_config
+}
+
+# KV-cache and attention settings, read from config. All are optional and
+# unset by default, so a config written before these keys existed produces
+# exactly the command line it produced before.
+#
+# Why they matter: generation on a dense model is memory-bandwidth bound, and
+# the KV cache is the part of the VRAM budget that grows with context. At f16
+# a 27B's cache costs roughly 64MiB per 1K tokens, so a full 131072-token
+# context is ~8GiB on top of the weights — enough to push a ~25GB Q6 off a
+# single 32GB card and into a cross-GPU split. cache_type_k/v of q8_0 roughly
+# halves that, which is usually the difference between "fits on one GPU" and
+# "needs -big".
+#
+# flash_attn accepts either a boolean (true emits a bare --flash-attn, for
+# older builds that take no argument) or a string (emitted as
+# --flash-attn <value>, for builds that expect on|off|auto). A quantised V
+# cache requires flash attention, so if cache_type_v is set and flash_attn
+# isn't, it defaults to "on".
+#
+# rope_scaling / rope_scale / yarn_orig_ctx push the context window past what
+# the model was trained for. llama.cpp's YaRN is *static* — the scale applies
+# to every request, not just long ones — so turning it on trades quality on
+# ordinary short prompts for reach on long ones. Leave it unset unless you
+# specifically need a window larger than the model's native max, which for
+# Qwen3.8-27B is already 262144.
+#
+# spec_type enables speculative decoding. Qwen3.8 was trained with
+# multi-token-prediction heads and Unsloth's GGUFs carry them as blk.*.nextn.*
+# tensors, so "draft-mtp" needs no separate draft model — the head is already
+# in the file you loaded. It is opt-in: a build that supports it still ignores
+# those tensors without the flag, and a build older than llama.cpp PR #22673
+# (July 2026, b10335) ignores them even with it, silently. Reported gains run
+# +33% to +120% depending on the card. spec_draft_n_max is worth sweeping 2-4;
+# spec_draft_p_min (0.60-0.75) helps on bandwidth-limited rigs.
+#
+# batch_size / ubatch_size govern prompt processing rather than generation.
+# They matter at large windows, where prefilling the prompt dominates the wait
+# before the first token; a larger ubatch trades compute-buffer VRAM for
+# prefill throughput.
+#
+# parallel sets llama-server's concurrent request slots. It is read here but
+# deliberately not emitted by perf_cmd_args, because v1's start already passes
+# --parallel from its own CLI flag and would otherwise pass it twice; the
+# start paths apply it themselves. It matters mainly with spec_type: a build
+# that defaults to 4 slots will make speculative decoding measure as though it
+# did nothing at all.
+#
+# Populates CACHE_TYPE_K, CACHE_TYPE_V, FLASH_ATTN, ROPE_SCALING, ROPE_SCALE,
+# YARN_ORIG_CTX, SPEC_TYPE, SPEC_DRAFT_N_MAX, SPEC_DRAFT_P_MIN, BATCH_SIZE,
+# UBATCH_SIZE, PARALLEL. Pass a config key name (e.g. "vulkan_split") to let
+# that block override the top-level values.
+read_perf_config() {
+    local scope="${1:-}" key
+    for key in cache_type_k cache_type_v flash_attn rope_scaling rope_scale yarn_orig_ctx \
+               spec_type spec_draft_n_max spec_draft_p_min batch_size ubatch_size parallel; do
+        local value
+        value=$(jq -r --arg k "$key" 'if has($k) and .[$k] != null then (.[$k] | tostring) else empty end' "$CONFIG_FILE" 2>/dev/null || true)
+        if [[ -n "$scope" ]]; then
+            local override
+            override=$(jq -r --arg s "$scope" --arg k "$key" 'if (.[$s] | type) == "object" and (.[$s] | has($k)) and .[$s][$k] != null then (.[$s][$k] | tostring) else empty end' "$CONFIG_FILE" 2>/dev/null || true)
+            [[ -n "$override" ]] && value="$override"
+        fi
+        printf -v "${key^^}" '%s' "$value"
+    done
+
+    # A quantised V cache is only supported with flash attention on.
+    if [[ -n "$CACHE_TYPE_V" ]] && [[ -z "$FLASH_ATTN" ]]; then
+        FLASH_ATTN="on"
+    fi
+    return 0
+}
+
+# Emit the llama-server flags for the settings read_perf_config found, one
+# token per line, so callers can splat them into their cmd_args array. Emits
+# nothing when none of the keys are configured.
+perf_cmd_args() {
+    if [[ -n "$FLASH_ATTN" ]]; then
+        if [[ "$FLASH_ATTN" == "true" ]]; then
+            printf '%s\n' "--flash-attn"
+        elif [[ "$FLASH_ATTN" != "false" ]]; then
+            printf '%s\n%s\n' "--flash-attn" "$FLASH_ATTN"
+        fi
+    fi
+    [[ -n "$CACHE_TYPE_K" ]] && printf '%s\n%s\n' "--cache-type-k" "$CACHE_TYPE_K"
+    [[ -n "$CACHE_TYPE_V" ]] && printf '%s\n%s\n' "--cache-type-v" "$CACHE_TYPE_V"
+
+    [[ -n "$BATCH_SIZE" ]] && printf '%s\n%s\n' "--batch-size" "$BATCH_SIZE"
+    [[ -n "$UBATCH_SIZE" ]] && printf '%s\n%s\n' "--ubatch-size" "$UBATCH_SIZE"
+
+    if [[ -n "$SPEC_TYPE" ]]; then
+        printf '%s\n%s\n' "--spec-type" "$SPEC_TYPE"
+        [[ -n "$SPEC_DRAFT_N_MAX" ]] && printf '%s\n%s\n' "--spec-draft-n-max" "$SPEC_DRAFT_N_MAX"
+        [[ -n "$SPEC_DRAFT_P_MIN" ]] && printf '%s\n%s\n' "--spec-draft-p-min" "$SPEC_DRAFT_P_MIN"
+    elif [[ -n "$SPEC_DRAFT_N_MAX" ]] || [[ -n "$SPEC_DRAFT_P_MIN" ]]; then
+        warn "spec_draft_* are set but spec_type is not — ignoring them. Set spec_type to \"draft-mtp\" to enable."
+    fi
+
+    if [[ -n "$ROPE_SCALING" ]] && [[ "$ROPE_SCALING" != "none" ]]; then
+        printf '%s\n%s\n' "--rope-scaling" "$ROPE_SCALING"
+        [[ -n "$ROPE_SCALE" ]] && printf '%s\n%s\n' "--rope-scale" "$ROPE_SCALE"
+        [[ -n "$YARN_ORIG_CTX" ]] && printf '%s\n%s\n' "--yarn-orig-ctx" "$YARN_ORIG_CTX"
+        # stderr, so it doesn't land in the captured argument stream
+        warn "rope_scaling=${ROPE_SCALING} is active — llama.cpp applies it statically, to short prompts as well as long ones."
+    elif [[ -n "$ROPE_SCALE" ]] || [[ -n "$YARN_ORIG_CTX" ]]; then
+        warn "rope_scale/yarn_orig_ctx are set but rope_scaling is not — ignoring them. Set rope_scaling to \"yarn\" to enable."
+    fi
+    return 0
 }
 
 # Read the vulkan_split config block for -big commands. Populates VULKAN_BINARY,
@@ -232,6 +342,19 @@ read_vulkan_config() {
     VULKAN_SPLIT_MODE=$(jq -r '.vulkan_split.split_mode // "layer"' "$CONFIG_FILE")
     VULKAN_TENSOR_SPLIT=$(jq -r '(.vulkan_split.tensor_split // []) | join(",")' "$CONFIG_FILE")
     VULKAN_ENV=$(jq -r '(.vulkan_split.env // {}) | to_entries[] | "\(.key)=\(.value)"' "$CONFIG_FILE" 2>/dev/null || true)
+    read_perf_config "vulkan_split"
+
+    # -big has roughly twice the VRAM of a single card, so its usable context
+    # ceiling is a different number from the one that fits on one GPU — a
+    # 27B's cache costs ~64MiB per 1K tokens at f16, which is 16GiB at a full
+    # 262144 window. Sharing one top-level default_context between the two
+    # means either -big is capped at what one card can hold or start/-dual
+    # defaults to something that won't fit. Optional; falls through to the
+    # top-level default_context when unset.
+    local vulkan_ctx
+    vulkan_ctx=$(jq -r '.vulkan_split.default_context // empty' "$CONFIG_FILE" 2>/dev/null || true)
+    [[ -n "$vulkan_ctx" ]] && DEFAULT_CTX="$vulkan_ctx"
+    return 0
 }
 
 # Read the dual_gpu config block for -dual commands. Populates R9700A_PORT,
@@ -302,6 +425,45 @@ run_in_container() {
     local cmd="$1"
     ensure_container_running >/dev/null
     distrobox enter -T "$CONTAINER" -- bash -c "$cmd"
+}
+
+# Resolve the container's id without a pipe.
+#
+# `podman ps ... | head -1` is unsafe here: head exits after one line, and if
+# podman is still writing it takes SIGPIPE. Under `set -o pipefail` that makes
+# the whole pipeline non-zero, and under `set -e` the assignment it feeds is
+# fatal — which is how a stop could abort the script after announcing it was
+# stopping but before anything got started again. It is a race, so it only
+# bites sometimes. Read the whole output, then take the first line in-shell.
+_container_id() {
+    local ids
+    ids=$(podman ps --filter "name=^${CONTAINER}$" --format "{{.ID}}" 2>/dev/null) || ids=""
+    printf '%s' "${ids%%$'\n'*}"
+}
+
+# Stop whatever llama-server is listening on a port inside the container.
+#
+# Two hazards, both of which have bitten:
+#
+#   - `pkill -f` matches whole command lines, and distrobox shares the host PID
+#     namespace, so a plain "llama-server.*--port N" pattern can match the very
+#     `podman exec ... pkill ...` chain issuing it and kill its own caller. The
+#     bracket in "[l]lama-server" is the usual defence: it matches a literal
+#     "llama-server" while the pattern's own text does not contain that string.
+#
+#   - a `podman exec` that returns non-zero (its shell killed, the container
+#     gone) is fatal under `set -e`. The `|| true` therefore sits outside the
+#     exec, not only inside the shell it runs — the inner one cannot help if
+#     the exec itself is what failed.
+_kill_llama_on_port() {
+    local port="$1" cid
+    cid=$(_container_id)
+    [[ -z "$cid" ]] || {
+        podman exec "$cid" bash -c "pkill -f -- '[l]lama-server.*--port ${port}' 2>/dev/null || true" 2>/dev/null || true
+        sleep 2
+        podman exec "$cid" bash -c "pkill -9 -f -- '[l]lama-server.*--port ${port}' 2>/dev/null || true" 2>/dev/null || true
+    }
+    return 0
 }
 
 # Launch a detached daemon inside the container via podman exec -d
@@ -801,7 +963,18 @@ cmd_start() {
     )
     if [[ -n "$parallel" ]]; then
         cmd_args+=("--parallel" "$parallel")
+        # Speculative decoding's win comes from batching a drafted run through
+        # one forward pass; splitting the batch across slots eats it, and it is
+        # reportedly gone by --parallel 4. Serve concurrent requests or draft
+        # ahead, not both.
+        if [[ -n "$SPEC_TYPE" ]] && [[ "$parallel" != "1" ]]; then
+            warn "spec_type=${SPEC_TYPE} with --parallel ${parallel}: speculative decoding gains shrink with concurrent slots and are gone by 4. Use --parallel 1 to measure them."
+        fi
     fi
+    local perf_arg
+    while IFS= read -r perf_arg; do
+        [[ -n "$perf_arg" ]] && cmd_args+=("$perf_arg")
+    done < <(perf_cmd_args)
 
     # Add mmproj if found
     local mmproj_file=""
@@ -927,18 +1100,11 @@ _do_stop() {
     fi
 
     info "Stopping llama-server on GPU ${_d_id} inside container '${CONTAINER}'..."
-    local container_id
-    container_id=$(podman ps --filter "name=^${CONTAINER}$" --format "{{.ID}}" 2>/dev/null | head -1)
-
-    if [[ -n "$container_id" ]]; then
-        get_gpu_config "$_d_id"
-        local _d_port
-        _d_port=$(gpu_port)
-        # Kill only the instance on this GPU's port
-        podman exec "$container_id" bash -c "pkill -f 'llama-server.*--port ${_d_port}' 2>/dev/null || true"
-        sleep 2
-        podman exec "$container_id" bash -c "pkill -9 -f 'llama-server.*--port ${_d_port}' 2>/dev/null || true"
-    fi
+    get_gpu_config "$_d_id"
+    local _d_port
+    _d_port=$(gpu_port)
+    # Kill only the instance on this GPU's port
+    _kill_llama_on_port "$_d_port"
 
     rm -f "$_d_pid_file"
     info "GPU ${_d_id}: Server stopped."
@@ -1148,12 +1314,18 @@ cmd_start_big() {
     local model_name=""
     local thinking="$DEFAULT_THINKING"
     local ctx="$DEFAULT_CTX"
+    local parallel="${PARALLEL:-}"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --model) model_name="$2"; shift 2 ;;
             --thinking) thinking="$2"; shift 2 ;;
             --ctx) ctx="$2"; shift 2 ;;
+            --parallel) parallel="$2"
+                        if ! [[ "$parallel" =~ ^[1-9][0-9]*$ ]]; then
+                            error "--parallel must be a positive integer"
+                        fi
+                        shift 2 ;;
             *) error "Unknown option: $1" ;;
         esac
     done
@@ -1231,6 +1403,22 @@ cmd_start_big() {
         "--host" "0.0.0.0"
         "--jinja"
     )
+    if [[ -n "$parallel" ]]; then
+        cmd_args+=("--parallel" "$parallel")
+        # Speculative decoding batches a drafted run through one forward pass;
+        # splitting that batch across slots eats the win, and it is reportedly
+        # gone by 4. Left unset, a recent llama.cpp defaults to 4 slots, so
+        # measuring MTP without pinning this reads as "it did nothing".
+        if [[ -n "$SPEC_TYPE" ]] && [[ "$parallel" != "1" ]]; then
+            warn "spec_type=${SPEC_TYPE} with --parallel ${parallel}: speculative decoding gains shrink with concurrent slots and are gone by 4. Use --parallel 1 to measure them."
+        fi
+    elif [[ -n "$SPEC_TYPE" ]]; then
+        warn "spec_type=${SPEC_TYPE} with no parallel set: this build may default to 4 slots, which hides the speculative-decoding gain. Set \"parallel\": 1 in config."
+    fi
+    local perf_arg
+    while IFS= read -r perf_arg; do
+        [[ -n "$perf_arg" ]] && cmd_args+=("$perf_arg")
+    done < <(perf_cmd_args)
 
     local mmproj_file=""
     if [[ -n "$model_dir_path" ]]; then
@@ -1310,14 +1498,7 @@ cmd_stop_big() {
     fi
 
     info "Stopping Vulkan llama-server inside container '${CONTAINER}'..."
-    local container_id
-    container_id=$(podman ps --filter "name=^${CONTAINER}$" --format "{{.ID}}" 2>/dev/null | head -1)
-
-    if [[ -n "$container_id" ]]; then
-        podman exec "$container_id" bash -c "pkill -f 'llama-server.*--port ${VULKAN_PORT}' 2>/dev/null || true"
-        sleep 2
-        podman exec "$container_id" bash -c "pkill -9 -f 'llama-server.*--port ${VULKAN_PORT}' 2>/dev/null || true"
-    fi
+    _kill_llama_on_port "$VULKAN_PORT"
 
     rm -f "$BIG_PID_FILE"
     info "Vulkan combined-VRAM server stopped."
@@ -1575,6 +1756,10 @@ _start_dual_instance() {
         "--host" "0.0.0.0"
         "--jinja"
     )
+    local perf_arg
+    while IFS= read -r perf_arg; do
+        [[ -n "$perf_arg" ]] && cmd_args+=("$perf_arg")
+    done < <(perf_cmd_args)
 
     local mmproj_file=""
     if [[ -n "$model_dir_path" ]]; then
@@ -1647,14 +1832,7 @@ _stop_dual_instance() {
     fi
 
     info "[${gpu_key}] Stopping llama-server inside container '${CONTAINER}'..."
-    local container_id
-    container_id=$(podman ps --filter "name=^${CONTAINER}$" --format "{{.ID}}" 2>/dev/null | head -1)
-
-    if [[ -n "$container_id" ]]; then
-        podman exec "$container_id" bash -c "pkill -f 'llama-server.*--port ${port}' 2>/dev/null || true"
-        sleep 2
-        podman exec "$container_id" bash -c "pkill -9 -f 'llama-server.*--port ${port}' 2>/dev/null || true"
-    fi
+    _kill_llama_on_port "$port"
 
     rm -f "$pid_file"
     info "[${gpu_key}] Server stopped."
@@ -2993,6 +3171,8 @@ Commands:
     --model <name>      Model name (required)
     --thinking <bool>   Enable thinking mode (default: ${DEFAULT_THINKING:-true})
     --ctx <n>           Context size (default: ${DEFAULT_CTX:-131072})
+    --parallel <n>      Concurrent request slots (default: config "parallel",
+                        else llama.cpp's own, often 4). Pin to 1 for spec_type/MTP.
   stop-big    Stop the Vulkan combined-VRAM server
   restart-big Restart the Vulkan combined-VRAM server
     --model <name>      Model name (required — not remembered between restarts)
