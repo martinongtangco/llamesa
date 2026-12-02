@@ -145,6 +145,25 @@ async function getGenStatus(): Promise<GenStatus | null> {
   }
 }
 
+// llama.cpp combined-VRAM (-big) status. Null when the server has no
+// vulkan_split block.
+interface BigStatus {
+  running: boolean;
+  model: string | null;
+  port: number;
+}
+async function getBigStatus(): Promise<BigStatus | null> {
+  try {
+    const out = await runLlamesa(["status-big"]);
+    return extractJson(out) as BigStatus;
+  } catch {
+    return null;
+  }
+}
+
+const isMultiGpu = (r: RadStatus) => (r.gpus?.length ?? 1) > 1;
+const shortModel = (m: string | null | undefined) => (m ? m.split("/").pop()! : "unknown");
+
 // Ports from the server config, cached per session. One short SSH call.
 let portsCache: number[] | null = null;
 async function getPorts(): Promise<number[]> {
@@ -229,7 +248,9 @@ interface StartOptions {
 }
 
 // The three settings the user asked to be prompted for, after the model.
-async function askStartOptions(ctx: CommandCtx, model: ModelEntry, backend: "radiance" | "gguf"): Promise<StartOptions> {
+// askParallel false leaves parallel to the server config (the TP2 instance
+// pins max_num_seqs low; more sequences leave no VRAM for the experts).
+async function askStartOptions(ctx: CommandCtx, model: ModelEntry, backend: "radiance" | "gguf", askParallel = true): Promise<StartOptions> {
   if (ctx.mode !== "tui") {
     // Non-interactive: server defaults (thinking on, model max ctx, 8 seqs)
     const maxCtx = await modelMaxContext(model, backend);
@@ -249,6 +270,7 @@ async function askStartOptions(ctx: CommandCtx, model: ModelEntry, backend: "rad
   } else if (maxCtx) {
     ctxVal = maxCtx;
   }
+  if (!askParallel) return { thinking, ctx: ctxVal, parallel: null };
   const parRaw = (await ctx.ui.input("Parallel sequences?", "[1-32, Enter for the server default]:"))?.trim();
   let parallel: number | null = null;
   if (parRaw) {
@@ -421,16 +443,29 @@ async function pickModel(ctx: CommandCtx, gpuLabel: string, arg: string | undefi
 async function startGpu(ctx: CommandCtx, gpuId: number, model: ModelEntry, backend: "radiance" | "gguf", opts: StartOptions): Promise<void> {
   const ports = await getPorts();
   const port = ports[gpuId] ?? FALLBACK_PORTS[gpuId];
-  const [gpus, rad] = await Promise.all([getAllStatus(), getRadStatus()]);
+  const [gpus, rad, big] = await Promise.all([getAllStatus(), getRadStatus(), getBigStatus()]);
   const current = gpus.find((g) => g.gpu_id === gpuId);
-  const radOnPort = rad?.find((r) => r.port === port && r.running);
-  const blocker = radOnPort ?? (current?.running ? current : null);
-  if (blocker) {
-    const what = radOnPort ? `${radOnPort.model ?? "unknown"} (radiance)` : `${current!.model ?? "unknown"} (llama.cpp)`;
-    const ok = await ctx.ui.confirm(`GPU ${gpuId} is running ${what} on port ${port}`, "Stop it and start the new session?");
+  // The per-GPU instance on this port, or a TP2 instance spanning this GPU.
+  const radHere = radOnGpu(rad, gpuId, port);
+  let what: string | null = null;
+  let stopArgs: string[] = [];
+  if (radHere && isMultiGpu(radHere)) {
+    what = `the two-GPU server ${shortModel(radHere.model ?? radHere.name)} (radiance ${radHere.gpu_id}, port ${radHere.port}, GPUs ${radHere.gpus!.join("+")})`;
+    stopArgs = ["stop-rad", "--gpu", radHere.gpu_id];
+  } else if (radHere) {
+    what = `${radHere.model ?? "unknown"} (radiance) on port ${port}`;
+    stopArgs = ["stop-rad", "--gpu", radHere.gpu_id];
+  } else if (big?.running) {
+    what = `${shortModel(big.model)} (llama.cpp -big across both GPUs, port ${big.port})`;
+    stopArgs = ["stop-big"];
+  } else if (current?.running) {
+    what = `${current.model ?? "unknown"} (llama.cpp) on port ${port}`;
+    stopArgs = ["stop", "--gpu", String(gpuId)];
+  }
+  if (what) {
+    const ok = await ctx.ui.confirm(`GPU ${gpuId} is running ${what}`, "Stop it and start the new session?");
     if (!ok) throw new Error("cancelled");
-    if (radOnPort) await runLlamesa(["stop-rad", "--gpu", radOnPort.gpu_id], 60_000);
-    else await runLlamesa(["stop", "--gpu", String(gpuId)], 60_000);
+    await runLlamesa(stopArgs, 60_000);
     await sleep(3_000);
   }
 
@@ -438,7 +473,7 @@ async function startGpu(ctx: CommandCtx, gpuId: number, model: ModelEntry, backe
   let logFile: string;
   if (backend === "radiance" || rad) {
     // Radiance is the primary engine: one TP1 podman container per GPU.
-    const inst = rad?.find((r) => r.port === port);
+    const inst = rad?.find((r) => r.port === port && !isMultiGpu(r));
     const key = inst?.gpu_id ?? `r9700${gpuId === 1 ? "b" : "a"}`;
     logFile = `~/.llamesa/pistart-${key}.log`;
     const args = [`start-rad`, `--gpu`, key, `--model`, model.name, `--thinking`, opts.thinking];
@@ -463,11 +498,18 @@ async function startGpu(ctx: CommandCtx, gpuId: number, model: ModelEntry, backe
   // app does while it polls HTTP in parallel. The SSH child is deliberately not
   // awaited: it runs alongside the /health polling below and exits on its own
   // when start-rad finishes (or dies with pi if pi exits).
+  await fireAndWait(ctx, remote, logFile, port, `${model.name} on GPU ${gpuId}`);
+  ctx.ui.notify(`GPU ${gpuId}: running ${model.name} on port ${port} (thinking ${opts.thinking}, ctx ${opts.ctx ?? "server default"}, parallel ${opts.parallel ?? "server default"})`, "info");
+}
+
+// Fire a synchronous server-side start without awaiting it, then poll /health
+// on `port` until it answers. Fails fast on an [ERROR] in the start log.
+async function fireAndWait(ctx: CommandCtx, remote: string, logFile: string, port: number, label: string): Promise<void> {
   void runSsh(remote, 600_000).catch(() => {});
-  ctx.ui.notify(`start fired on GPU ${gpuId} (log: ${logFile})`, "info");
+  ctx.ui.notify(`start fired: ${label} (log: ${logFile})`, "info");
 
   const startedAt = Date.now();
-  ctx.ui.setStatus("llamesa", `starting ${model.name} on GPU ${gpuId} … 0s`);
+  ctx.ui.setStatus("llamesa", `starting ${label} … 0s`);
   try {
     // One early log check: a bad model name or the RAM safety guard fail the
     // start in seconds instead of after the full health window.
@@ -486,11 +528,8 @@ async function startGpu(ctx: CommandCtx, gpuId: number, model: ModelEntry, backe
     while (Date.now() < deadline) {
       await sleep(HEALTH_POLL_MS);
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
-      ctx.ui.setStatus("llamesa", `starting ${model.name} on GPU ${gpuId} … ${elapsed}s`);
-      if (await healthOk(port)) {
-        ctx.ui.notify(`GPU ${gpuId}: running ${model.name} on port ${port} (thinking ${opts.thinking}, ctx ${opts.ctx ?? "server default"}, parallel ${opts.parallel ?? "server default"})`, "info");
-        return;
-      }
+      ctx.ui.setStatus("llamesa", `starting ${label} … ${elapsed}s`);
+      if (await healthOk(port)) return;
     }
     throw new Error(`health timeout after ${HEALTH_TIMEOUT_MS / 1000}s. Check: tail -f ${logFile}`);
   } finally {
@@ -530,6 +569,95 @@ function startCommand(gpuId: number, label: string) {
       }
     },
   };
+}
+
+// ── Two-GPU Radiance server (tensor parallel, e.g. Qwen3.8-Flash-Next) ───
+
+// The configured multi-GPU Radiance instance (radiance.instances.<key> with
+// "gpus": [0, 1]), or a clear error when the server has none.
+async function findTp2Instance(): Promise<{ inst: RadStatus; rad: RadStatus[] }> {
+  const rad = await getRadStatus();
+  const inst = rad?.find(isMultiGpu);
+  if (!rad || !inst) {
+    throw new Error('the server has no two-GPU Radiance instance (a radiance.instances entry with "gpus": [0, 1])');
+  }
+  return { inst, rad };
+}
+
+async function listTp2Models(key: string): Promise<ModelEntry[]> {
+  const out = await runLlamesa(["list-models-rad", "--gpu", key]);
+  const parsed = extractJson(out);
+  return (Array.isArray(parsed) ? parsed : []) as ModelEntry[];
+}
+
+// Everything holding a GPU the TP2 instance needs, as "what" + the stop command.
+async function tp2Blockers(inst: RadStatus, rad: RadStatus[]): Promise<Array<{ what: string; stop: string[] }>> {
+  const need = inst.gpus ?? [0, 1];
+  const [gpus, big, gen] = await Promise.all([getAllStatus(), getBigStatus(), getGenStatus()]);
+  const out: Array<{ what: string; stop: string[] }> = [];
+  if (inst.running) {
+    out.push({ what: `${shortModel(inst.model ?? inst.name)} (this two-GPU server, port ${inst.port})`, stop: ["stop-rad", "--gpu", inst.gpu_id] });
+  }
+  for (const r of rad) {
+    if (r === inst || !r.running) continue;
+    // An instance without a gpus list (older server) is assumed to block.
+    if ((r.gpus ?? need).some((g) => need.includes(g))) {
+      out.push({ what: `${shortModel(r.model ?? r.name)} (radiance ${r.gpu_id}, port ${r.port})`, stop: ["stop-rad", "--gpu", r.gpu_id] });
+    }
+  }
+  if (big?.running) out.push({ what: `${shortModel(big.model)} (llama.cpp -big, port ${big.port})`, stop: ["stop-big"] });
+  for (const g of gpus) {
+    if (g.running && need.includes(g.gpu_id)) {
+      out.push({ what: `${shortModel(g.model)} (llama.cpp on GPU ${g.gpu_id}, port ${g.port})`, stop: ["stop", "--gpu", String(g.gpu_id)] });
+    }
+  }
+  if (gen?.running && need.includes(gen.gpu)) {
+    out.push({ what: `the video server (GPU ${gen.gpu}, port ${gen.port})`, stop: ["stop-gen"] });
+  }
+  return out;
+}
+
+async function startTp2(ctx: CommandCtx, arg: string | undefined): Promise<void> {
+  ctx.ui.setStatus("llamesa", "llamesa-start-tp2: checking the server …");
+  const { inst, rad } = await findTp2Instance();
+  const key = inst.gpu_id;
+  const entries = await listTp2Models(key);
+  ctx.ui.setStatus("llamesa", undefined);
+
+  let entry: ModelEntry;
+  if (arg) {
+    entry = entries.find((e) => e.name === arg) ?? { name: arg };
+    if (!entries.some((e) => e.name === arg)) ctx.ui.notify(`warning: "${arg}" not in the ${key} model list; trying as given`, "warning");
+  } else if (ctx.mode !== "tui") {
+    throw new Error("model argument required: /llamesa-start-tp2 <model>");
+  } else {
+    if (entries.length === 0) throw new Error(`no models in the ${key} instance's models_dir`);
+    const choice = entries.length === 1 ? entries[0].name : await ctx.ui.select(`Start ${key} (both GPUs) — pick model`, entries.map((e) => e.name));
+    if (!choice) throw new Error("cancelled");
+    entry = entries.find((e) => e.name === choice)!;
+  }
+  ctx.ui.notify(`model: ${entry.name}`, "info");
+  const opts = await askStartOptions(ctx, entry, "radiance", false);
+
+  const blockers = await tp2Blockers(inst, rad);
+  if (blockers.length > 0) {
+    const list = blockers.map((b) => b.what).join("; ");
+    if (ctx.mode !== "tui") throw new Error(`both GPUs must be free; running now: ${list}`);
+    const ok = await ctx.ui.confirm(`The two-GPU server needs GPUs ${(inst.gpus ?? [0, 1]).join(" and ")}`, `This stops: ${list}. Continue?`);
+    if (!ok) throw new Error("cancelled");
+    for (const b of blockers) await runLlamesa(b.stop, 90_000);
+    await sleep(3_000);
+  }
+
+  const logFile = `~/.llamesa/pistart-${key}.log`;
+  const args = ["start-rad", "--gpu", key, "--model", entry.name, "--thinking", opts.thinking];
+  if (opts.ctx) args.push("--ctx", String(opts.ctx));
+  const remote = `bash ~/.llamesa/llamesa.sh ${args.map(shellQuote).join(" ")} >> ${logFile} 2>&1`;
+  await fireAndWait(ctx, remote, logFile, inst.port, `${entry.name} on both GPUs`);
+  ctx.ui.notify(
+    `${key}: running ${entry.name} on GPUs ${(inst.gpus ?? [0, 1]).join("+")}, port ${inst.port} (thinking ${opts.thinking}, ctx ${opts.ctx ?? "server default"})`,
+    "info",
+  );
 }
 
 // ── Video generation (Radiance video server, start-gen) ──────────────────
@@ -846,6 +974,29 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("llamesa-start", startCommand(0, "GPU 0 (R9700A, port 1234)"));
   pi.registerCommand("llamesa-start-2nd", startCommand(1, "GPU 1 (R9700B, port 1235)"));
+
+  pi.registerCommand("llamesa-start-tp2", {
+    description: "Start one Radiance server across both GPUs (tensor parallel, e.g. Qwen3.8-Flash-Next, port 1238)",
+    getArgumentCompletions: async (prefix: string) => {
+      try {
+        const { inst } = await findTp2Instance();
+        const names = (await listTp2Models(inst.gpu_id)).map((e) => e.name);
+        const filtered = names.filter((n) => n.toLowerCase().startsWith(prefix.toLowerCase()));
+        return filtered.length > 0 ? filtered.map((n) => ({ value: n, label: n })) : null;
+      } catch {
+        return null;
+      }
+    },
+    handler: async (args, ctx) => {
+      try {
+        await startTp2(ctx, args?.trim() || undefined);
+      } catch (err) {
+        ctx.ui.setStatus("llamesa", undefined);
+        const msg = (err as Error).message;
+        ctx.ui.notify(msg === "cancelled" ? "llamesa-start-tp2: cancelled" : `llamesa-start-tp2: ${msg}`, msg === "cancelled" ? "info" : "error");
+      }
+    },
+  });
 
   pi.registerCommand("llamesa-stop", {
     description: "Stop all LLaMesa instances (both GPUs, all engines, the video server too)",
