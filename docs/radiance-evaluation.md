@@ -479,6 +479,51 @@ A Radiance instance may list several GPUs: `radiance.instances.tp2 = {"gpus": [0
 | Client `/start-tp2` | asks before stopping per-GPU Radiance instances or the video server, then picks a model from the instance's directory, thinking, context; header pill "radiance · TP2 · 2 GPUs". `/start` and `/start-2nd` refuse while `tp2` runs; `/stop`, `/restart`, `/health`, `/logs` and chat work on it as on any instance. `/video` offers to stop it. |
 | Pi extension | `/llamesa` shows the `tp2` instance on both GPUs with its port; the video tool sees it as holding the video GPU. Pi needs a provider entry for port 1238 in `~/.pi/agent/models.json` to chat with it (not written by this repo). |
 
+### Qwen4-35B-A3B on Radiance 2.5.0 (2026-12-17)
+
+Model file: `qwen4-35b-a3b-iqr-v4.rad` (42.17 GB) from [zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4](https://huggingface.co/zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4), SHA-256 `d8cf7e22…57e0`, the same file [akougkas.io](https://akougkas.io/journal/2026/serving-qwen4-35b-a3b-on-a-radeon-ai-pro-r9700/) served on one R9700. It is hard-linked into both `models-radiance` and `models-radiance-flash`, so it starts on a per-GPU instance and on `tp2`.
+
+**Engine:** Radiance 2.10.1 refuses every Qwen4 IQR-V4 file on gfx1201 (`moe_gemm_q_gated`, trellis u4/u5 codes, `i8a8h`: "resolved to no kernel"). That includes this file and StillDeadcode's `-1215` iq4r/iq5r files. 2.5.0 runs it, so Qwen4 is pinned to 2.5.0 while Flash-Next stays on 2.10.1.
+
+**`radiance.model_options[<model>]`** (new) sets per-model values that win over the instance's own, on whichever instance the model starts: `image`, `kv_cache_dtype`, `gpu_headroom_mib`, `placement`, `host_pool_mib`, `tp_wire`, `max_num_batched_tokens`, `prefix_cache_mib`, `ngram_placement` (new YAML key) and `min_free_ram_mb`. `null` leaves the key out of the YAML, so Qwen4 drops TP2's Flash-specific expert tiering, host pool and lossy wire. Image order is now: `model_options` image, then the instance's image, then `model_images`, then `radiance.image`.
+
+```json
+"model_options": {
+  "qwen4-35b-a3b-iqr-v4": {
+    "image": "docker.io/stilldeadcode/radiance:2.5.0",
+    "kv_cache_dtype": "i8", "ngram_placement": "ram",
+    "placement": null, "host_pool_mib": null, "tp_wire": null,
+    "min_free_ram_mb": 32768
+  }
+}
+```
+
+Plus `model_max_num_seqs["qwen4-35b-a3b-iqr-v4"] = 4`.
+
+**Thinking levels:** Qwen4's template takes `low`, `high` and `xhigh`; `medium` returns HTTP 400. Pi's entries map medium → `high` and high/xhigh/max → `xhigh`.
+
+Results (speculation on, i8 KV, 4 sequences; test runner, not llamesa):
+
+| | One card, 262k | Both GPUs, 1M | 27B iq5r, one card (same day) |
+|---|---|---|---|
+| Decode 2k / 8k / 32k (tok/s) | 216 / 217 / 217 | 313 / 315 / 290 | 102 / 100 / 88 |
+| Prefill (tok/s) | 9.4k–9.8k | ~9.3k | 2.5k–3.1k |
+| Tool calls, 25 runs | 0 bad (0.40 s) | 0 bad (0.25 s) | 0 bad (0.87 s) |
+| KV cache | 915k tokens | 2.98M tokens | 270k |
+| Needles | 256k found | 256k, 525k, 1.01M at 10/50/90% found | — |
+
+At 1.01M tokens: 146 s to first token (6.9k tok/s prefill), 58–80 tok/s decode. Host RAM used about 35 GB. Through llamesa on GPU A (1 GiB headroom): 835k-token cache.
+
+Pi coding task (ledger, hidden tests, max thinking), same day:
+
+| | Runs passing all 12 | Time per run | Thinking per run |
+|---|---|---|---|
+| Qwen4, Radiance 2.5.0, one card | 0 of 3 (11/12 each) | 13–17 s | 0.1k–1.4k chars |
+| Flash-Next, TP2 on 2.10.1 + i4r | 3 of 3 (4 of 4 with 2026-12-02) | 52–56 s | 6.8k–10.1k chars |
+| 27B iq5r (2026-12-02) | 0 of 3 | — | — |
+
+Every failure is the same hidden test, `between()` date order. Qwen4 thinks far less than Flash at the same Pi level; whether `xhigh` reaches its template through `chat_template_kwargs` was not checked.
+
 ## Open items
 
 1. The repo changes are uncommitted. The repo copy of `llamesa.sh` has the new `-rad` block and the `start-big` guard; the host copy is still ahead of the repo in other places (KV and spec options from another branch).

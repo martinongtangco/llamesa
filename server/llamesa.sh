@@ -2200,8 +2200,16 @@ cmd_logs_dual() {
 # they refuse while it runs. It needs a 2.x image (the YAML config). It may set
 # its own models_dir, default_context, max_num_seqs, kv_cache_dtype,
 # speculative, gpu_headroom_mib, image, served_model_name, placement,
-# host_pool_mib, tp_wire, max_num_batched_tokens, prefix_cache_mib and
-# min_free_ram_mb; anything unset falls back to the radiance block.
+# host_pool_mib, tp_wire, max_num_batched_tokens, prefix_cache_mib,
+# ngram_placement and min_free_ram_mb; anything unset falls back to the
+# radiance block.
+#
+# radiance.model_options[<model>] overrides those per model file, on whichever
+# instance it starts: image, kv_cache_dtype, gpu_headroom_mib, placement,
+# host_pool_mib, tp_wire, max_num_batched_tokens, prefix_cache_mib,
+# ngram_placement, min_free_ram_mb. A null value leaves the key out of the YAML
+# (the engine default), so a model can drop an instance setting tuned for
+# another model (TP2's Flash-Next expert tiering, for example).
 
 # Populates RAD_IMAGE, RAD_MODELS_DIR, RAD_NAME (container prefix),
 # RAD_SERVED_BASE, RAD_DEFAULT_CTX (context used when --ctx is not given, falls
@@ -2358,12 +2366,31 @@ rad_served_name() {
     echo "${base}-${suffix}"
 }
 
-# Image for a model: radiance.model_images[<model>] when set, else radiance.image.
-# Lets one file stay on an older engine (2.x refuses MXFP4/FP8 .rad files, so
-# those map to 1.17.0) while the rest use the default. An instance's own
-# "image" wins over both.
+# Per-model override: radiance.model_options[<model>][<opt>]. Prints the value
+# ("" for null: leave the key out) and succeeds when the model sets the option;
+# fails, printing nothing, when it does not mention it.
+rad_model_opt() {
+    jq -er --arg m "$1" --arg o "$2" '
+        (.radiance.model_options[$m] // {}) as $mo
+        | if ($mo | has($o)) then (if $mo[$o] == null then "" else ($mo[$o] | tostring) end)
+          else error("unset") end' "$CONFIG_FILE" 2>/dev/null
+}
+
+# A model's own setting when it has one, else the given instance value.
+rad_eff() {
+    local v
+    if v=$(rad_model_opt "$1" "$2"); then echo "$v"; else echo "$3"; fi
+}
+
+# Image for a model: radiance.model_options[<model>].image first (a file that
+# needs a particular engine, wherever it starts), then the instance's own
+# "image", then radiance.model_images[<model>], then radiance.image.
+# model_images lets one file stay on an older engine (2.x refuses MXFP4/FP8
+# .rad files, so those map to 1.17.0) while the rest use the default.
 rad_image_for() {
     local model="$1" key="${2:-}" own=""
+    own=$(rad_model_opt "$model" image || true)
+    if [[ -n "$own" ]]; then echo "$own"; return 0; fi
     [[ -n "$key" ]] && own=$(rad_inst_own "$key" image)
     if [[ -n "$own" ]]; then echo "$own"; return 0; fi
     jq -r --arg m "$model" --arg d "$RAD_IMAGE" '.radiance.model_images[$m] // $d' "$CONFIG_FILE"
@@ -2393,8 +2420,8 @@ rad_image_major() {
 _write_rad_yaml() {
     local out="$1" served="$2" model_name="$3" model_file="$4" ctx="$5" seqs="$6" thinking="$7" port="$8" key="$9"
     local kv base headroom spec tp ncards cards="" i
-    kv=$(rad_inst_opt "$key" kv_cache_dtype "$RAD_KV_DTYPE")
-    headroom=$(rad_inst_opt "$key" gpu_headroom_mib "$RAD_HEADROOM")
+    kv=$(rad_eff "$model_name" kv_cache_dtype "$(rad_inst_opt "$key" kv_cache_dtype "$RAD_KV_DTYPE")")
+    headroom=$(rad_eff "$model_name" gpu_headroom_mib "$(rad_inst_opt "$key" gpu_headroom_mib "$RAD_HEADROOM")")
     spec=$(rad_inst_spec "$key")
     tp="${RAD_INST_TP[$key]}"
     # 1.x "fp8" KV is "i8" in 2.x for Qwen (2.x fp8 is the GLM latent cache).
@@ -2419,12 +2446,13 @@ _write_rad_yaml() {
             [[ "$other" != "$served" && "$other" != "$base" && "$other" != "$model_name" ]] && aliases+=("\"${other}\"")
         done
     fi
-    local placement host_pool tp_wire batched prefix_cache
-    placement=$(rad_inst_own "$key" placement)
-    host_pool=$(rad_inst_own "$key" host_pool_mib)
-    tp_wire=$(rad_inst_own "$key" tp_wire)
-    batched=$(rad_inst_own "$key" max_num_batched_tokens)
-    prefix_cache=$(rad_inst_own "$key" prefix_cache_mib)
+    local placement host_pool tp_wire batched prefix_cache ngram
+    placement=$(rad_eff "$model_name" placement "$(rad_inst_own "$key" placement)")
+    host_pool=$(rad_eff "$model_name" host_pool_mib "$(rad_inst_own "$key" host_pool_mib)")
+    tp_wire=$(rad_eff "$model_name" tp_wire "$(rad_inst_own "$key" tp_wire)")
+    batched=$(rad_eff "$model_name" max_num_batched_tokens "$(rad_inst_own "$key" max_num_batched_tokens)")
+    prefix_cache=$(rad_eff "$model_name" prefix_cache_mib "$(rad_inst_own "$key" prefix_cache_mib)")
+    ngram=$(rad_eff "$model_name" ngram_placement "$(rad_inst_own "$key" ngram_placement)")
     {
         echo "# written by llamesa.sh start-rad; regenerated on every start"
         echo "server:"
@@ -2448,6 +2476,7 @@ _write_rad_yaml() {
         [[ -n "$host_pool" ]]    && echo "    host-pool-mib: ${host_pool}"
         [[ -n "$batched" ]]      && echo "    max-num-batched-tokens: ${batched}"
         [[ -n "$prefix_cache" ]] && echo "    prefix-cache-mib: ${prefix_cache}"
+        [[ -n "$ngram" ]]        && echo "    ngram-placement: ${ngram}"
         echo "    max-model-len: ${ctx}"
         echo "    kv-cache-dtype: ${kv}"
         echo "    max-num-seqs: ${seqs}"
@@ -2743,13 +2772,17 @@ cmd_start_rad() {
         # the whole-file check_ram_safety guard does not apply. Radiance pins
         # host_pool_mib plus the embedding, checkpoint slots and arenas up front
         # (about 22 GB for the 113 GiB Flash-Next with a 14 GiB pool).
-        need_mb=$(rad_inst_own "$first" min_free_ram_mb)
+        need_mb=$(rad_eff "$model_name" min_free_ram_mb "$(rad_inst_own "$first" min_free_ram_mb)")
         need_mb="${need_mb:-36864}"
     else
         # Each instance pins roughly 10-12 GiB of host memory (checkpoint slots,
         # embeddings) on top of the page-cached model file.
         check_ram_safety "$model_file" "" "start-rad"
         need_mb=$(( ${#RAD_SEL[@]} * 12288 + 4096 ))
+        # A model that pins more (an n-gram table in RAM) says so per instance.
+        local model_mb
+        model_mb=$(rad_model_opt "$model_name" min_free_ram_mb || true)
+        [[ -n "$model_mb" ]] && need_mb=$(( ${#RAD_SEL[@]} * model_mb + 4096 ))
     fi
     if [[ -n "$avail_mb" ]] && [[ "$avail_mb" -lt "$need_mb" ]]; then
         error "start-rad: only ${avail_mb}MB RAM available, ${#RAD_SEL[@]} instance(s) need about ${need_mb}MB of pinned host memory. Stop other servers first."
