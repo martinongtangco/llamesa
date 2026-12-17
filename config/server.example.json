@@ -94,7 +94,8 @@
           "placement": null,
           "host_pool_mib": null,
           "tp_wire": null,
-          "min_free_ram_mb": 32768
+          "min_free_ram_mb": 32768,
+          "native_context": 1048576
         }
       }
     }

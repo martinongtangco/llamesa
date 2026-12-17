@@ -500,6 +500,8 @@ Model file: `qwen4-35b-a3b-iqr-v4.rad` (42.17 GB) from [zihaomu/Qwen4-35B-A3B-Ra
 
 Plus `model_max_num_seqs["qwen4-35b-a3b-iqr-v4"] = 4`.
 
+`native_context` (1048576 for Qwen4) is the model's trained maximum. `list-models-rad` reports it, and the Pi extension's start commands offer it as a preset. The context prompt in `/llamesa-start`, `/llamesa-start-2nd` and `/llamesa-start-tp2` is now a picker: **Native max**, **1M** when the native max is above it, **256K** when the native max is above that, and **Custom…**, which takes a number, `256k` or `1m` (k = 1024) and warns above the native max. On one card a 1M setting starts, but the KV cache holds about 835k tokens, so a single prompt cannot use the full 1M there; use both GPUs (2.98M-token cache) for that.
+
 **Thinking levels:** Qwen4's template takes `low`, `high` and `xhigh`; `medium` returns HTTP 400. Pi's entries map medium → `high` and high/xhigh/max → `xhigh`.
 
 Results (speculation on, i8 KV, 4 sequences; test runner, not llamesa):

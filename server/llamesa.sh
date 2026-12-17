@@ -2207,7 +2207,8 @@ cmd_logs_dual() {
 # radiance.model_options[<model>] overrides those per model file, on whichever
 # instance it starts: image, kv_cache_dtype, gpu_headroom_mib, placement,
 # host_pool_mib, tp_wire, max_num_batched_tokens, prefix_cache_mib,
-# ngram_placement, min_free_ram_mb. A null value leaves the key out of the YAML
+# ngram_placement, min_free_ram_mb, and native_context (the model's trained
+# maximum, reported by list-models-rad). A null value leaves the key out of the YAML
 # (the engine default), so a model can drop an instance setting tuned for
 # another model (TP2's Flash-Next expert tiering, for example).
 
@@ -2552,11 +2553,14 @@ cmd_list_models_rad() {
     local f
     while IFS= read -r f; do
         [[ -z "$f" ]] && continue
-        local name size
+        local name size native
         name=$(basename "$f" .rad)
         size=$(stat -c%s "$f" 2>/dev/null || echo 0)
+        # native_context: the model's trained maximum (model_options[<model>]
+        # .native_context), which can be above the instance default (Qwen4: 1M).
+        native=$(rad_model_opt "$name" native_context || true)
         # The vision tower lives inside the .rad container, so there is no separate mmproj.
-        entries+=("{\"name\":\"${name}\",\"path\":\"${f}\",\"size_bytes\":${size},\"has_mmproj\":false,\"mmproj_path\":\"\",\"backend\":\"radiance\",\"context_length\":${dctx:-null}}")
+        entries+=("{\"name\":\"${name}\",\"path\":\"${f}\",\"size_bytes\":${size},\"has_mmproj\":false,\"mmproj_path\":\"\",\"backend\":\"radiance\",\"context_length\":${dctx:-null},\"native_context\":${native:-null}}")
     done < <(find "$dir" -maxdepth 2 -name "*.rad" -type f 2>/dev/null | sort)
     if [[ ${#entries[@]} -eq 0 ]]; then
         echo "[]"
