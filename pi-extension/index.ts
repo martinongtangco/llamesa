@@ -198,6 +198,7 @@ async function healthOk(port: number): Promise<boolean> {
 interface ModelEntry {
   name: string;
   context_length?: number | null;
+  native_context?: number | null; // Radiance: the model's trained maximum, when configured
   path?: string;
 }
 async function listStartModels(): Promise<{ entries: ModelEntry[]; backend: "radiance" | "gguf" }> {
@@ -215,10 +216,12 @@ async function listStartModels(): Promise<{ entries: ModelEntry[]; backend: "rad
   return { entries: parsed as ModelEntry[], backend: "gguf" };
 }
 
-// The model's native max context. Radiance: context_length from list-models-rad
-// (the server's RAD_DEFAULT_CTX, equal to the served max_model_len).
-// llama.cpp fallback: model-context reads the GGUF header.
+// The model's native max context. Radiance: native_context from list-models-rad
+// when the server config sets one (model_options[<model>].native_context, e.g.
+// Qwen4's 1M), else context_length (the instance default, equal to the served
+// max_model_len). llama.cpp fallback: model-context reads the GGUF header.
 async function modelMaxContext(entry: ModelEntry, backend: "radiance" | "gguf"): Promise<number | undefined> {
+  if (typeof entry.native_context === "number" && entry.native_context > 0) return entry.native_context;
   if (typeof entry.context_length === "number") return entry.context_length;
   if (backend === "gguf" && entry.path) {
     try {
@@ -250,6 +253,33 @@ interface StartOptions {
 // The three settings the user asked to be prompted for, after the model.
 // askParallel false leaves parallel to the server config (the TP2 instance
 // pins max_num_seqs low; more sequences leave no VRAM for the experts).
+const ONE_M = 1_048_576;
+const fmtCtx = (n: number) => `${n.toLocaleString("en-US")}${n === ONE_M ? " (1M)" : n === 262_144 ? " (256K)" : ""}`;
+
+// Context presets: the model's native max, 1M when the model reaches it, 256K
+// when the native max is above it (a full 1M session may not fit one card's
+// KV cache), and a custom value. Returns null for "server default".
+async function askContext(ctx: CommandCtx, maxCtx: number | undefined): Promise<number | null> {
+  const presets: { label: string; value: number | null }[] = [];
+  if (maxCtx) presets.push({ label: `Native max: ${fmtCtx(maxCtx)}`, value: maxCtx });
+  else presets.push({ label: "Server default", value: null });
+  if (maxCtx && maxCtx > ONE_M) presets.push({ label: fmtCtx(ONE_M), value: ONE_M });
+  if (maxCtx && maxCtx > 262_144) presets.push({ label: fmtCtx(262_144), value: 262_144 });
+  const custom = "Custom…";
+  const choice = await ctx.ui.select("Context size", [...presets.map((p) => p.label), custom]);
+  const hit = presets.find((p) => p.label === choice);
+  if (hit) return hit.value;
+  if (choice !== custom) return presets[0].value; // cancelled: keep the default
+  const raw = (await ctx.ui.input("Custom context size", maxCtx ? `tokens, up to ${maxCtx}` : "tokens"))?.trim() ?? "";
+  if (!raw) return presets[0].value;
+  // 256k = 262144, 1m = 1048576 (context sizes are powers of two).
+  const m = /^(\d+(?:\.\d+)?)\s*([km]?)$/i.exec(raw.replace(/[_,]/g, ""));
+  const n = m ? Math.round(Number(m[1]) * (m[2].toLowerCase() === "k" ? 1024 : m[2].toLowerCase() === "m" ? ONE_M : 1)) : NaN;
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid context size: ${raw}`);
+  if (maxCtx && n > maxCtx) ctx.ui.notify(`warning: ${n} is above this model's native max (${maxCtx})`, "warning");
+  return n;
+}
+
 async function askStartOptions(ctx: CommandCtx, model: ModelEntry, backend: "radiance" | "gguf", askParallel = true): Promise<StartOptions> {
   if (ctx.mode !== "tui") {
     // Non-interactive: server defaults (thinking on, model max ctx, 8 seqs)
@@ -258,18 +288,7 @@ async function askStartOptions(ctx: CommandCtx, model: ModelEntry, backend: "rad
   }
   const thinking = (await ctx.ui.select("Thinking mode", ["on", "off"])) === "off" ? "off" : "on";
   const maxCtx = await modelMaxContext(model, backend);
-  const ctxRaw = await ctx.ui.input(
-    "Context size",
-    maxCtx ? `blank = model max (${maxCtx})` : "blank = server default",
-  );
-  let ctxVal: number | null = null;
-  if (ctxRaw && ctxRaw.trim()) {
-    const n = Number(ctxRaw.trim());
-    if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid context size: ${ctxRaw}`);
-    ctxVal = n;
-  } else if (maxCtx) {
-    ctxVal = maxCtx;
-  }
+  const ctxVal = await askContext(ctx, maxCtx);
   if (!askParallel) return { thinking, ctx: ctxVal, parallel: null };
   const parRaw = (await ctx.ui.input("Parallel sequences?", "[1-32, Enter for the server default]:"))?.trim();
   let parallel: number | null = null;
