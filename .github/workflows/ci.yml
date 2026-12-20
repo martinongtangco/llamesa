@@ -16,7 +16,9 @@ jobs:
           bash -n server/llamesa.sh
           bash -n install.sh
       - name: ShellCheck
-        run: shellcheck server/llamesa.sh install.sh
+        run: shellcheck server/llamesa.sh install.sh server/tests/*.sh
+      - name: Function tests
+        run: for t in server/tests/*.sh; do bash "$t" || exit 1; done
 
   extension:
     name: Extension load test

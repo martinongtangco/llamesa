@@ -2186,7 +2186,9 @@ cmd_logs_dual() {
 # GPU, port and served model name. Instances are keyed like -dual (r9700a,
 # r9700b). Without --gpu every configured instance is targeted; --gpu r9700a
 # (or the GPU index) targets one. A config without "instances" behaves as a
-# single instance r9700a on radiance.gpu / radiance.port.
+# single instance r9700a on radiance.gpu / radiance.port. A one-GPU instance
+# may set "gpus": [N] instead of "gpu": N, and its own served_model_name
+# (served as given, without the -a/-b suffix).
 #
 # Multi-GPU (tensor-parallel) instances: an instance with "gpus": [0, 1]
 # instead of "gpu" runs one Radiance process across those GPUs (tp = the GPU
@@ -2352,14 +2354,21 @@ rad_container()    { echo "${RAD_NAME}-$1"; }
 rad_log_file()     { echo "${LLAMESA_DIR}/rad-$1.log"; }
 rad_session_file() { echo "${LLAMESA_DIR}/rad_session_$1.json"; }
 
-# Served model name: <base>-<a|b>, base defaults to the model name. A
-# multi-GPU instance serves a different model from the per-GPU ones, so it
-# uses its own served_model_name, else the model name, with no suffix.
+# Served model name. An instance that sets its own served_model_name serves
+# exactly that, with no suffix: always so for a multi-GPU instance (it serves
+# a different model from the per-GPU ones), and for a one-GPU instance when it
+# sets one. Otherwise a multi-GPU instance serves the model name, and a
+# one-GPU instance <base>-<key without "r9700"> (qwen3.8-27b-a), base being
+# radiance.served_model_name, else the model name.
 rad_served_name() {
     local key="$1" model="$2" base suffix
+    base=$(rad_inst_own "$key" served_model_name)
+    if [[ -n "$base" ]]; then
+        echo "$base"
+        return 0
+    fi
     if rad_is_multi "$key"; then
-        base=$(rad_inst_own "$key" served_model_name)
-        echo "${base:-$model}"
+        echo "$model"
         return 0
     fi
     base="${RAD_SERVED_BASE:-$model}"
