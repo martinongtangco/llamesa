@@ -526,6 +526,47 @@ Pi coding task (ledger, hidden tests, max thinking), same day:
 
 Every failure is the same hidden test, `between()` date order. Qwen4 thinks far less than Flash at the same Pi level; whether `xhigh` reaches its template through `chat_template_kwargs` was not checked.
 
+### Inkling 2 Mini on Radiance 2.11.0 (2026-12-20)
+
+Model file: `inkling-2-mini-iq4r-v4.rad` (15,496,360,448 bytes, 14.43 GiB) from [StillDeadcode/inkling-2-mini-iq4r-v4](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4), SHA-256 `1522e6d7…03dcc9`: IQR-V4 experts, the DFlash2 drafter (7 tokens a step) and the vision tower. Hard-linked into `models-radiance` and `models-radiance-flash`, so it starts on `r9700a`, `r9700b` and `tp2`. It needs Radiance 2.3.0 or newer; it runs on 2.11.0, which also carries the fused-op fix that 2.10.1 lacks for Qwen4.
+
+**Config:** `model_options["inkling-2-mini-iq4r-v4"]` sets the 2.11.0 image, i8 KV and drops TP2's Flash settings (`placement`, `host_pool_mib`, `tp_wire` null), `min_free_ram_mb` 8192 and `native_context` 1048576; `model_max_num_seqs` is 1 (example in `config/server.example.json`).
+
+**Context:** the file was converted with `--max-ctx 200000`, but that is not a cap. On both GPUs 1,048,576 loads with the drafter on: 17.2 / 16.6 GiB per card, flat after prompts (the KV cache is allocated at start). The 8 full-attention layers take 16.25 KiB of KV a token; the 40 windowed layers a fixed ~246 MiB. One card holds up to 512k (24.3 GB, 524,320-token cache); 1M on one card fails with out of memory. At 200k one card uses about 19 GB, leaving the other card free.
+
+**Reasoning:** Radiance passes `reasoning_effort` to Inkling's template, which knows low, medium, high, xhigh and max; `none` is passed as a level of its own and the model still reasons about as much as at `low` (70–200 tokens on short prompts). Unset means `high`. There is no way to turn reasoning off.
+
+Results (speculation on unless stated, i8 KV, 1 sequence; Qwen3.8-27B iq5r on `r9700a` at 262k, 4 sequences, Radiance 2.2.0, MTP on):
+
+| Prefill / decode (tok/s) | ~2.8k tokens | ~10.6k | ~43k | Tool calls, 25 runs |
+|---|---|---|---|---|
+| Inkling, one card | 6.2k / 130–165 | 6.4k / 185–193 | 5.4k / 114–153 | 0 malformed |
+| Inkling, one card, drafter off | 6.1k / 69 | 6.3k / 67 | 5.3k / 63 | — |
+| Inkling, both GPUs | 6.1k / 186 | 6.4k / 151–257 | 6.0k / 171–189 | 0 malformed |
+| Qwen3.8-27B, one card | 3.0k / 150–157 | 2.9k / 151–154 | 2.5k / 132–135 | 0 malformed |
+| Qwen3.8-27B, MTP off | 3.0k / 31 | 2.9k / 31 | 2.5k / 30 | — |
+
+Long prompts on both GPUs: 32k 5.4 s to first token, 128k 27 s, 507k 199 s, 1,008,906 tokens 644 s (1.6k tok/s), decode 177 / 147 / 82 / 58 tok/s. The needle was found every time; at 32k and 507k the model saw it but declined to repeat a "passphrase" in its answer.
+
+Pi coding tasks (one each in pi-milya, LibreLMS `shared` and llamesa, graded by hidden tests, Pi thinking medium): Inkling on both GPUs 3 of 3 in 38–42 s each; Qwen3.8-27B 3 of 3 in 110–164 s each, with about twice the output tokens.
+
+**Pi:** each `llamesa-*` provider in `~/.pi/agent/models.json` lists `inkling-2-mini-iq4r-v4` (on a per-GPU port the file name is an alias of the served name). The providers use `thinkingFormat: "qwen-chat-template"`, which sends only `enable_thinking` and `preserve_thinking` (Pi 1.8.0 ignores the provider's `chatTemplateKwargs` in that format), so the Inkling entry overrides `compat` to send a plain `reasoning_effort`, and maps Pi's off to `low`, because `none` does not turn reasoning off:
+
+```json
+{
+  "id": "inkling-2-mini-iq4r-v4",
+  "name": "Inkling 2 Mini (Radiance)",
+  "reasoning": true,
+  "compat": { "thinkingFormat": "openai", "supportsReasoningEffort": true },
+  "thinkingLevelMap": { "off": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "input": ["text", "image"],
+  "contextWindow": 1048576,
+  "maxTokens": 65536
+}
+```
+
+`contextWindow` is 1048576 under `llamesa-tp2` and 524288 under `llamesa-1st` / `llamesa-2nd` (one card's limit).
+
 ## Open items
 
 1. The repo changes are uncommitted. The repo copy of `llamesa.sh` has the new `-rad` block and the `start-big` guard; the host copy is still ahead of the repo in other places (KV and spec options from another branch).

@@ -85,8 +85,17 @@
           "min_free_ram_mb": 36864
         }
       },
-      "model_max_num_seqs": { "qwen4-35b-a3b-iqr-v4": 4 },
+      "model_max_num_seqs": { "qwen4-35b-a3b-iqr-v4": 4, "inkling-2-mini-iq4r-v4": 1 },
       "model_options": {
+        "inkling-2-mini-iq4r-v4": {
+          "image": "docker.io/stilldeadcode/radiance:2.11.0",
+          "kv_cache_dtype": "i8",
+          "placement": null,
+          "host_pool_mib": null,
+          "tp_wire": null,
+          "min_free_ram_mb": 8192,
+          "native_context": 1048576
+        },
         "qwen4-35b-a3b-iqr-v4": {
           "image": "docker.io/stilldeadcode/radiance:2.5.0",
           "kv_cache_dtype": "i8",
