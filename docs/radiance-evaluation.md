@@ -583,3 +583,36 @@ Pi coding tasks (one each in pi-milya, LibreLMS `shared` and llamesa, graded by 
 - [christopherpaquin/Radiance-vLLM-AMD-R9700](https://github.com/christopherpaquin/Radiance-vLLM-AMD-R9700)
 - [13pgeiser/rdna4_engines](https://github.com/13pgeiser/rdna4_engines)
 - Level1Techs video: https://youtu.be/Ty4lTwykmKY (not watched; it was described as having no numbers)
+
+## 2026-12-25: runaway turns in Pi
+
+Two different failures looked like "context degeneration" in long Pi sessions.
+
+**Flash-Next writes `?!?!?!` or `✓✓✓✓`.** Pi session logs, turns containing gibberish:
+
+| Flash-Next TP2 setup | Turns | Gibberish turns |
+|---|---|---|
+| Radiance 2.2.0, `i8` KV (2 to 11 Dec) | ~3,800 | 0 |
+| Radiance 2.10.1, `i4r` KV (from 17 Dec) | ~3,800 | 53, all 22 to 24 Dec |
+
+The engine version and the KV type changed together, so which one is at fault is not known. The example config is back on 2.2.0 with `i8`.
+
+**Qwen4-35B narrates a tool call without making it** ("I'll run it. OK. Let me do it.") until it hits the output cap. Replaying one failing 180k-token request reproduced it. A thinking budget ends the reasoning block, and the model then makes the call. In Pi's `models.json`, on each Qwen model served by Radiance:
+
+```json
+"samplingParams": { "thinking_token_budget": 8192 }
+```
+
+Normal turns rarely need more: 8 of 7,355 Flash-Next turns and 20 of 757 Qwen4 turns went over 8,192. Replays of that request (16,384-token cap):
+
+| Setting | Runs | Hit the cap without a tool call |
+|---|---|---|
+| Baseline | 6 | 1 |
+| `thinking_token_budget: 8192` | 15 | 0 |
+| `thinking_token_budget: 4096` | 6 | 0 |
+| DRY | 6 | 1 |
+| `preserve_thinking: false` | 6 | 1 |
+| `reasoning_effort` low / high | 6 / 6 | 0 / 0 (one high run looped for 13k tokens first) |
+| `presence_penalty: 1.0` | 6 | 0 (one run used 12k tokens) |
+
+Six runs are too few to rank the settings against a 1-in-6 baseline. The budget was chosen because it is a hard limit. Flash-Next has not been re-run since the rollback.

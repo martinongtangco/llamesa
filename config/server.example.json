@@ -72,11 +72,11 @@
         "tp2": {
           "gpus": [0, 1],
           "port": 1238,
-          "image": "docker.io/stilldeadcode/radiance:2.10.1",
+          "image": "docker.io/stilldeadcode/radiance:2.2.0",
           "models_dir": "/var/mnt/games/models-radiance-flash",
           "default_context": 262144,
           "max_num_seqs": 8,
-          "kv_cache_dtype": "i4r",
+          "kv_cache_dtype": "i8",
           "gpu_headroom_mib": 96,
           "placement": "expert_tiered",
           "host_pool_mib": 14336,
