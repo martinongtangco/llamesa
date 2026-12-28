@@ -428,6 +428,8 @@ Server commands (needs `"radiance": {"gen": {"models_dir": "...", "gpu": 1, "por
 
 `start-rad` and `start-big` refuse while the video server holds a GPU.
 
+GPU memory: the video server has its own headroom, `radiance.gen.gpu_headroom_mib` (default 256), and ignores the chat one. LTX-2.5 needs about 21.10 GiB for weights plus a 9.21 GiB activation arena, so at 1024 MiB it fitted with only 7 MiB to spare. On 2026-12-28 the monitor had moved to GPU 1, Steam's gaming mode held about 630 MiB there, and startup failed with `VRAM pool budgets are empty`. At 256 MiB it starts beside that session with about 200 MiB to spare.
+
 Pi extension: `/llamesa-video [description]` asks for size and length, optionally has a running Qwen instance expand the idea into the long description LTX was trained on (shown for approval), asks before starting the video server (and before stopping a chat instance on its GPU), shows step progress, and saves the MP4 plus a `.txt` with the prompt and seed to `~/Videos/llamesa`. `/llamesa-video-stop` stops the server; `/llamesa` shows it and `/llamesa-stop` stops it too. Tested through the extension's code with a simulated UI (three paths: plain text, Qwen-expanded with chat on the other GPU, and stopping chat on GPU 1 first), not in Pi's own interface.
 
 Windows client: `/video` and `/video-stop` in the command palette, the same flow (size, length, optional Qwen prompt, asks before starting the server or stopping a chat instance, live step progress, MP4 + `.txt` saved to the Videos folder, offers to open it). Tested by running `Cmd-Video` with scripted answers (server not running, Qwen on GPU 0 writing the prompt); the client's own screens were not driven. The client's `/stop` does not stop the video server; use `/video-stop`.
