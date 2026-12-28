@@ -13,6 +13,7 @@ const SSH_HOST = "100.126.215.69";
 const FALLBACK_PORTS = [1234, 1235];
 const HEALTH_TIMEOUT_MS = 300_000; // matches server-side health wait
 const HEALTH_POLL_MS = 2_000;
+const START_LOG_CHECK_MS = 10_000; // how often a start checks its log for an [ERROR]
 const VIDEO_DIR = join(homedir(), "Videos", "llamesa");
 const VIDEO_JOB_TIMEOUT_MS = 15 * 60_000;
 
@@ -96,6 +97,25 @@ function runSsh(remote: string, timeoutMs = 30_000): Promise<{ stdout: string; s
       },
     );
   });
+}
+
+// Start logs on the server are appended to, so an old failure stays in them.
+// Each start writes its own marker line first, and only lines after it count.
+function fireStart(command: string, logFile: string): string {
+  const marker = `pi-start-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  void runSsh(`{ echo ${marker}; ${command}; } >> ${logFile} 2>&1`, 600_000).catch(() => {});
+  return marker;
+}
+
+// The [ERROR] line of the start that wrote `marker`, or null (also when the
+// log cannot be read yet).
+async function startError(logFile: string, marker: string): Promise<string | null> {
+  try {
+    const { stdout } = await runSsh(`sed -n '/${marker}/,$p' ${logFile}`, 10_000);
+    return stdout.split(/\r?\n/).find((l) => l.includes("[ERROR]"))?.trim() ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // Run one llamesa.sh subcommand over SSH. stdout is JSON only (server contract).
@@ -498,7 +518,7 @@ async function startGpu(ctx: CommandCtx, gpuId: number, model: ModelEntry, backe
     const args = [`start-rad`, `--gpu`, key, `--model`, model.name, `--thinking`, opts.thinking];
     if (opts.ctx) args.push(`--ctx`, String(opts.ctx));
     if (opts.parallel !== null) args.push(`--parallel`, String(opts.parallel));
-    remote = `bash ~/.llamesa/llamesa.sh ${args.map(shellQuote).join(" ")} >> ${logFile} 2>&1`;
+    remote = `bash ~/.llamesa/llamesa.sh ${args.map(shellQuote).join(" ")}`;
   } else {
     logFile = `~/.llamesa/pistart-gpu${gpuId}.log`;
     const args = [`start`, `--gpu`, String(gpuId), `--model`, model.name, `--thinking`, opts.thinking];
@@ -508,7 +528,7 @@ async function startGpu(ctx: CommandCtx, gpuId: number, model: ModelEntry, backe
       if (parallel < opts.parallel) ctx.ui.notify(`warning: llama.cpp caps --parallel at 4; using ${parallel}`, "warning");
       args.push(`--parallel`, String(parallel));
     }
-    remote = `bash ~/.llamesa/llamesa.sh ${args.map(shellQuote).join(" ")} >> ${logFile} 2>&1`;
+    remote = `bash ~/.llamesa/llamesa.sh ${args.map(shellQuote).join(" ")}`;
   }
   // The remote command runs start-rad SYNCHRONOUSLY (no nohup, no &). The
   // background-job variant dies the moment the SSH session closes (SIGHUP) —
@@ -524,23 +544,18 @@ async function startGpu(ctx: CommandCtx, gpuId: number, model: ModelEntry, backe
 // Fire a synchronous server-side start without awaiting it, then poll /health
 // on `port` until it answers. Fails fast on an [ERROR] in the start log.
 async function fireAndWait(ctx: CommandCtx, remote: string, logFile: string, port: number, label: string): Promise<void> {
-  void runSsh(remote, 600_000).catch(() => {});
+  const marker = fireStart(remote, logFile);
   ctx.ui.notify(`start fired: ${label} (log: ${logFile})`, "info");
 
   const startedAt = Date.now();
   ctx.ui.setStatus("llamesa", `starting ${label} … 0s`);
   try {
-    // One early log check: a bad model name or the RAM safety guard fail the
-    // start in seconds instead of after the full health window.
+    // Early log check: a bad model name or the RAM safety guard fail the start
+    // in seconds. Repeated below for failures while the model loads.
     await sleep(8_000);
-    try {
-      const { stdout } = await runSsh(`tail -n 20 ${logFile}`, 10_000);
-      const errLine = stdout.split(/\r?\n/).find((l) => l.includes("[ERROR]"));
-      if (errLine) throw new Error(errLine.trim());
-    } catch (err) {
-      if (err instanceof Error && err.message.includes("[ERROR]")) throw err;
-      // log not readable yet; keep polling
-    }
+    const early = await startError(logFile, marker);
+    if (early) throw new Error(early);
+    let checkedAt = Date.now();
     ctx.ui.notify("model loading: polling /health every 2s (up to 300s)", "info");
 
     const deadline = Date.now() + HEALTH_TIMEOUT_MS;
@@ -549,6 +564,11 @@ async function fireAndWait(ctx: CommandCtx, remote: string, logFile: string, por
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
       ctx.ui.setStatus("llamesa", `starting ${label} … ${elapsed}s`);
       if (await healthOk(port)) return;
+      if (Date.now() - checkedAt >= START_LOG_CHECK_MS) {
+        const failed = await startError(logFile, marker);
+        if (failed) throw new Error(failed);
+        checkedAt = Date.now();
+      }
     }
     throw new Error(`health timeout after ${HEALTH_TIMEOUT_MS / 1000}s. Check: tail -f ${logFile}`);
   } finally {
@@ -671,7 +691,7 @@ async function startTp2(ctx: CommandCtx, arg: string | undefined): Promise<void>
   const logFile = `~/.llamesa/pistart-${key}.log`;
   const args = ["start-rad", "--gpu", key, "--model", entry.name, "--thinking", opts.thinking];
   if (opts.ctx) args.push("--ctx", String(opts.ctx));
-  const remote = `bash ~/.llamesa/llamesa.sh ${args.map(shellQuote).join(" ")} >> ${logFile} 2>&1`;
+  const remote = `bash ~/.llamesa/llamesa.sh ${args.map(shellQuote).join(" ")}`;
   await fireAndWait(ctx, remote, logFile, inst.port, `${entry.name} on both GPUs`);
   ctx.ui.notify(
     `${key}: running ${entry.name} on GPUs ${(inst.gpus ?? [0, 1]).join("+")}, port ${inst.port} (thinking ${opts.thinking}, ctx ${opts.ctx ?? "server default"})`,
@@ -798,22 +818,21 @@ async function ensureGenServer(ctx: UiLike, mayStopChat = true): Promise<number>
   }
   const logFile = "~/.llamesa/pistart-gen.log";
   // Synchronous on the server, not awaited here (same pattern as startGpu).
-  void runSsh(`bash ~/.llamesa/llamesa.sh start-gen >> ${logFile} 2>&1`, 600_000).catch(() => {});
+  const marker = fireStart("bash ~/.llamesa/llamesa.sh start-gen", logFile);
   const startedAt = Date.now();
   try {
     await sleep(6_000);
-    try {
-      const { stdout } = await runSsh(`tail -n 20 ${logFile}`, 10_000);
-      const errLine = stdout.split(/\r?\n/).find((l) => l.includes("[ERROR]"));
-      if (errLine) throw new Error(errLine.trim());
-    } catch (err) {
-      if (err instanceof Error && err.message.includes("[ERROR]")) throw err;
-    }
+    let checkedAt = 0;
     while (Date.now() - startedAt < HEALTH_TIMEOUT_MS) {
       ctx.ui.setStatus("llamesa", `starting video server on GPU ${gen.gpu} … ${Math.round((Date.now() - startedAt) / 1000)}s`);
       if (await healthOk(gen.port)) {
         ctx.ui.notify(`video server ready on GPU ${gen.gpu}, port ${gen.port}`, "info");
         return gen.port;
+      }
+      if (Date.now() - checkedAt >= START_LOG_CHECK_MS) {
+        const failed = await startError(logFile, marker);
+        if (failed) throw new Error(failed);
+        checkedAt = Date.now();
       }
       await sleep(HEALTH_POLL_MS);
     }
