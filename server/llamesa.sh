@@ -2998,12 +2998,16 @@ read_gen_config() {
     GEN_HOST=$(jq -r '.radiance.gen.host // .radiance.host // "0.0.0.0"' "$CONFIG_FILE")
     GEN_IMAGE=$(jq -r --arg d "$RAD_IMAGE" '.radiance.gen.image // $d' "$CONFIG_FILE")
     GEN_RAM_MB=$(jq -r '.radiance.gen.min_free_ram_mb // 20480' "$CONFIG_FILE")
+    # Not the chat headroom: at 1024 MiB the LTX-2.5 weights fit with about 7 MiB to
+    # spare, so a desktop or Steam session on the same card stops the server starting.
+    GEN_HEADROOM=$(jq -r '.radiance.gen.gpu_headroom_mib // 256' "$CONFIG_FILE")
     GEN_NAME="${RAD_NAME}-gen"
     GEN_YAML="${LLAMESA_DIR}/rad-gen.yaml"
     GEN_LOG="${LLAMESA_DIR}/rad-gen.log"
     GEN_SESSION="${LLAMESA_DIR}/gen_session.json"
     [[ "$GEN_GPU" =~ ^[0-9]+$ ]] || error "radiance.gen.gpu must be a number"
     [[ "$GEN_PORT" =~ ^[0-9]+$ ]] || error "radiance.gen.port must be a number"
+    [[ "$GEN_HEADROOM" =~ ^[0-9]+$ ]] || error "radiance.gen.gpu_headroom_mib must be a number"
 }
 
 is_gen_running() {
@@ -3091,10 +3095,8 @@ cmd_start_gen() {
         echo "  host: ${GEN_HOST}"
         echo "  port: ${GEN_PORT}"
         echo "cards: [0]"
-        if [[ -n "$RAD_HEADROOM" ]]; then
-            echo "memory:"
-            echo "  gpu-headroom-mib: ${RAD_HEADROOM}"
-        fi
+        echo "memory:"
+        echo "  gpu-headroom-mib: ${GEN_HEADROOM}"
         echo "models:"
         echo "  \"${model_name}\":"
         echo "    model: /models/$(basename "$model_file")"
@@ -3117,8 +3119,12 @@ cmd_start_gen() {
     local waited=0
     while [[ $waited -lt 300 ]]; do
         if ! is_gen_running "$GEN_NAME"; then
-            timeout 20 podman logs --tail 30 "$GEN_NAME" >> "$GEN_LOG" 2>&1 || true
+            # The whole log: the reason is printed above a long startup report.
+            timeout 20 podman logs "$GEN_NAME" >> "$GEN_LOG" 2>&1 || true
             _stop_gen_container
+            if grep -q "the static (non-expert) weights alone want" "$GEN_LOG"; then
+                error "the video model does not fit on GPU ${gpu}: other programs (desktop, Steam) hold ${used_mib} MiB of it. Close them, or lower radiance.gen.gpu_headroom_mib (now ${GEN_HEADROOM}) — see ${GEN_LOG}"
+            fi
             error "the video server exited during startup — see ${GEN_LOG}"
         fi
         if curl -sf --max-time 2 "http://localhost:${GEN_PORT}/health" >/dev/null 2>&1; then
