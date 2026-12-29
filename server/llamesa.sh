@@ -170,6 +170,66 @@ _resolve_drm_card() {
     echo "${picked:-$fallback_card}"
 }
 
+# Hardware ID ("GPU-<16 hex>") of a gpus[] entry, empty when none is configured.
+# GPU indices follow PCI bus order, so adding, moving or losing a card renumbers
+# the others; the ID always names the same physical card.
+gpu_uuid() {
+    jq -r --argjson id "${1:-0}" '[.gpus[]? | select(.id == $id) | .uuid // empty][0] // empty' "$CONFIG_FILE" 2>/dev/null || true
+}
+
+# DRM card number of the card with this hardware ID; fails when it is absent.
+DRM_ROOT="${DRM_ROOT:-/sys/class/drm}"
+_drm_card_by_uuid() {
+    local want="${1#GPU-}" f
+    for f in "$DRM_ROOT"/card*/device/unique_id; do
+        [[ -r "$f" ]] || continue
+        if [[ "$(cat "$f" 2>/dev/null)" == "$want" ]]; then
+            f="${f%/device/unique_id}"
+            echo "${f##*card}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ROCR_VISIBLE_DEVICES value for one or more GPU ids, in the order given. An id
+# without a configured uuid stays an index. A configured card that is missing is
+# an error: falling back to the index would load the model on another card.
+rocr_devices() {
+    local id uuid out=""
+    for id in "$@"; do
+        uuid=$(gpu_uuid "$id")
+        if [[ -n "$uuid" ]]; then
+            _drm_card_by_uuid "$uuid" >/dev/null \
+                || error "GPU ${id} (${uuid}) is not detected. Check its slot and power cables, or update gpus[].uuid in ${CONFIG_FILE}."
+        fi
+        out+="${out:+,}${uuid:-$id}"
+    done
+    echo "$out"
+}
+
+# GGML_VK_VISIBLE_DEVICES value for one or more GPU ids, in the order given.
+# Vulkan numbers cards differently from ROCm (the one driving the display comes
+# first), but RADV's deviceUUID holds the PCI bus, which ties each number to a
+# card. Prints nothing when an id has no uuid or no match, so callers can fall back.
+vk_devices_by_uuid() {
+    local id uuid card bus idx list out=""
+    list=$(distrobox enter -T "$CONTAINER" -- bash -c "vulkaninfo --summary 2>/dev/null" 2>/dev/null </dev/null || true)
+    for id in "$@"; do
+        uuid=$(gpu_uuid "$id")
+        [[ -n "$uuid" ]] || return 0
+        card=$(_drm_card_by_uuid "$uuid") || return 0
+        bus=$(basename "$(readlink -f "$DRM_ROOT/card${card}/device")")   # 0000:12:00.0
+        bus="${bus#*:}"; bus="${bus%%:*}"
+        idx=$(awk -v want="00000000-${bus}00-0000-" '
+            /^GPU[0-9]+:/ { n = $1; gsub(/[^0-9]/, "", n) }
+            $1 == "deviceUUID" && index($3, want) == 1 { print n; exit }' <<< "$list")
+        [[ -n "$idx" ]] || return 0
+        out+="${out:+,}${idx}"
+    done
+    echo "$out"
+}
+
 # Extract a GPU entry from config by ID. Populates GPU_PORT, GPU_NAME,
 # GPU_HIP_DEVICE, GPU_DRM_CARD, and GPU_ENV.
 get_gpu_config() {
@@ -186,7 +246,15 @@ get_gpu_config() {
     # so same-VRAM entries (e.g. two 32GB R9700s) each resolve to a distinct card.
     vram_tie_rank=$(jq -r --argjson id "$gpu_id" --argjson vram "${vram_gb:-0}" \
         '[.gpus[] | select(.id < $id and (.vram_gb // 0) == $vram)] | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
-    GPU_DRM_CARD=$(_resolve_drm_card "$vram_gb" "${config_drm_card:-$gpu_id}" "$vram_tie_rank")
+    local uuid
+    uuid=$(gpu_uuid "$gpu_id")
+    if [[ -n "$uuid" ]]; then
+        # "none" when the card is missing: its sysfs paths then read as absent.
+        GPU_DRM_CARD=$(_drm_card_by_uuid "$uuid" || echo "none")
+        GPU_HIP_DEVICE="$uuid"
+    else
+        GPU_DRM_CARD=$(_resolve_drm_card "$vram_gb" "${config_drm_card:-$gpu_id}" "$vram_tie_rank")
+    fi
 
     # Build newline-separated export lines from .env object
     GPU_ENV=$(jq -r --argjson id "$gpu_id" '.gpus[] | select(.id == $id) | .env // {} | to_entries[] | "\(.key)=\(.value)"' "$CONFIG_FILE" 2>/dev/null || true)
@@ -896,6 +964,8 @@ cmd_start() {
 
     local use_port="${port_override:-$GPU_PORT}"
     export HIP_VISIBLE_DEVICES="$GPU_HIP_DEVICE"
+    # Stops here when this GPU's configured card is missing.
+    rocr_devices "$GPU_ID" >/dev/null || return 1
 
     if [[ -z "$model_name" ]]; then
         error "Model name required. Use --model <name>"
@@ -1013,6 +1083,14 @@ cmd_start() {
     if [[ -n "$GPU_ENV" ]]; then
         env_exports="$env_exports
 $(echo "$GPU_ENV" | sed 's/^/export /')"
+    fi
+    # HIP_VISIBLE_DEVICES means nothing to a Vulkan build, which would otherwise
+    # spread the model over every card in the box.
+    if [[ "$GPU_ENV" != *GGML_VK_VISIBLE_DEVICES=* ]]; then
+        local vk_devices
+        vk_devices=$(vk_devices_by_uuid "${GPU_ID:-0}")
+        [[ -n "$vk_devices" ]] && env_exports="$env_exports
+export GGML_VK_VISIBLE_DEVICES=${vk_devices}"
     fi
 
     # Start server as detached daemon via podman exec -d (survives distrobox session exit)
@@ -1443,6 +1521,15 @@ cmd_start_big() {
     if [[ -n "$VULKAN_ENV" ]]; then
         env_exports="$(echo "$VULKAN_ENV" | sed 's/^/export /')"
     fi
+    if [[ "$VULKAN_ENV" != *GGML_VK_VISIBLE_DEVICES=* ]]; then
+        local vk_devices
+        vk_devices=$(_big_visible_devices "$VULKAN_BINARY")
+        if [[ -n "$vk_devices" ]]; then
+            env_exports+="
+export GGML_VK_VISIBLE_DEVICES=${vk_devices}"
+            info "Using Vulkan devices ${vk_devices}"
+        fi
+    fi
 
     info "Launching Vulkan llama-server in container '${CONTAINER}'..."
     run_in_container_detached "
@@ -1665,7 +1752,7 @@ cmd_logs_big() {
 # Mirrors _resolve_drm_card's nearest-match approach — device enumeration
 # order is not guaranteed stable across process launches on this hardware.
 #
-# Optional 3rd arg excludes a device index from consideration. Needed now
+# Optional 3rd arg excludes device indices (space-separated) from consideration. Needed now
 # that both cards are identical 32GB R9700s: with equal target_gb for both
 # calls, plain nearest-match would tie and resolve both r9700a and r9700b to
 # the SAME device index. Callers pass the first-resolved index as the
@@ -1687,7 +1774,7 @@ _resolve_device_index() {
     while IFS= read -r line; do
         if [[ "$line" =~ [A-Za-z]+([0-9]+):.*\(([0-9]+)\ MiB, ]]; then
             local dev_idx="${BASH_REMATCH[1]}"
-            [[ -n "$exclude_idx" && "$dev_idx" == "$exclude_idx" ]] && continue
+            [[ " $exclude_idx " == *" $dev_idx "* ]] && continue
             local mib="${BASH_REMATCH[2]}"
             local gb=$(( mib / 1024 ))
             local diff=$(( gb - target_gb ))
@@ -1700,6 +1787,49 @@ _resolve_device_index() {
     done <<< "$list_output"
 
     echo "$best_index"
+}
+
+# True when GPUs 0 and 1 (r9700a, r9700b) both have a hardware ID.
+_dual_has_uuids() { [[ -n "$(gpu_uuid 0)" && -n "$(gpu_uuid 1)" ]]; }
+
+# Environment that shows a -dual server exactly GPU 0 and GPU 1, in that order,
+# so its device index equals the GPU id. Nothing when no hardware IDs are set.
+_dual_visible_env() {
+    _dual_has_uuids || return 0
+    local vk
+    echo "ROCR_VISIBLE_DEVICES=$(rocr_devices 0 1)"
+    vk=$(vk_devices_by_uuid 0 1)
+    [[ -z "$vk" ]] || echo "GGML_VK_VISIBLE_DEVICES=${vk}"
+}
+
+# Device index for -dual instance KEY: its GPU id when hardware IDs are set (see
+# _dual_visible_env), otherwise the nearest 32GB card, skipping EXCLUDE.
+_resolve_dual_device() {
+    local key="$1" binary="$2" exclude="${3:-}" id=0
+    [[ "$key" == "r9700b" ]] && id=1
+    if _dual_has_uuids; then
+        rocr_devices "$id" >/dev/null || return 1
+        echo "$id"
+    else
+        _resolve_device_index "$binary" 32 "$exclude"
+    fi
+}
+
+# GGML_VK_VISIBLE_DEVICES value that limits -big to the cards in gpus[]: without
+# it llama.cpp also sees any extra card in the box (a third GPU, for example).
+# By hardware ID when every gpus[] entry has one, otherwise by VRAM size.
+_big_visible_devices() {
+    local binary="$1" gb idx picked="" exact
+    # shellcheck disable=SC2046
+    exact=$(vk_devices_by_uuid $(jq -r '.gpus[]?.id' "$CONFIG_FILE" 2>/dev/null))
+    if [[ -n "$exact" ]]; then echo "$exact"; return 0; fi
+    while IFS= read -r gb; do
+        [[ -z "$gb" ]] && continue
+        idx=$(_resolve_device_index "$binary" "$gb" "$picked")
+        [[ -z "$idx" ]] && return 0
+        picked+="${picked:+ }${idx}"
+    done < <(jq -r '.gpus[]?.vram_gb // empty' "$CONFIG_FILE" 2>/dev/null)
+    tr ' ' '\n' <<< "$picked" | sort -n | paste -sd, -
 }
 
 _start_dual_instance() {
@@ -1784,6 +1914,8 @@ _start_dual_instance() {
     if [[ -n "$env_lines" ]]; then
         env_exports="$(echo "$env_lines" | sed 's/^/export /')"
     fi
+    env_exports+="
+$(_dual_visible_env | sed 's/^/export /')"
 
     info "[${gpu_key}] Launching llama-server in container '${CONTAINER}'..."
     run_in_container_detached "
@@ -2019,8 +2151,8 @@ cmd_start_dual() {
     fi
 
     local r9700a_device r9700b_device
-    r9700a_device=$(_resolve_device_index "$R9700A_BINARY" 32)
-    r9700b_device=$(_resolve_device_index "$R9700B_BINARY" 32 "$r9700a_device")
+    r9700a_device=$(_resolve_dual_device r9700a "$R9700A_BINARY")
+    r9700b_device=$(_resolve_dual_device r9700b "$R9700B_BINARY" "$r9700a_device")
     if [[ -z "$r9700a_device" ]]; then
         error "Could not resolve a Vulkan device for r9700a via --list-devices. Check dual_gpu.r9700a.llama_binary and that both GPUs are visible to Vulkan (vulkaninfo --summary)."
     fi
@@ -2089,7 +2221,7 @@ cmd_restart_dual() {
             _stop_dual_instance "r9700a" "$R9700A_PORT"
             sleep 3
             local r9700a_device
-            r9700a_device=$(_resolve_device_index "$R9700A_BINARY" 32)
+            r9700a_device=$(_resolve_dual_device r9700a "$R9700A_BINARY")
             [[ -z "$r9700a_device" ]] && error "Could not resolve a Vulkan device for r9700a via --list-devices."
             _start_dual_instance "r9700a" "$R9700A_PORT" "$R9700A_BINARY" "$R9700A_ENV" "$model_r9700a" "$ctx" "$r9700a_device"
             _wait_dual_instance "r9700a" "$R9700A_PORT"
@@ -2102,7 +2234,7 @@ cmd_restart_dual() {
             _stop_dual_instance "r9700b" "$R9700B_PORT"
             sleep 3
             local r9700b_device
-            r9700b_device=$(_resolve_device_index "$R9700B_BINARY" 32)
+            r9700b_device=$(_resolve_dual_device r9700b "$R9700B_BINARY")
             [[ -z "$r9700b_device" ]] && error "Could not resolve a Vulkan device for r9700b via --list-devices."
             _start_dual_instance "r9700b" "$R9700B_PORT" "$R9700B_BINARY" "$R9700B_ENV" "$model_r9700b" "$ctx" "$r9700b_device"
             _wait_dual_instance "r9700b" "$R9700B_PORT"
@@ -2116,8 +2248,8 @@ cmd_restart_dual() {
             _stop_dual_instance "r9700b" "$R9700B_PORT"
             sleep 3
             local both_r9700a_device both_r9700b_device
-            both_r9700a_device=$(_resolve_device_index "$R9700A_BINARY" 32)
-            both_r9700b_device=$(_resolve_device_index "$R9700B_BINARY" 32 "$both_r9700a_device")
+            both_r9700a_device=$(_resolve_dual_device r9700a "$R9700A_BINARY")
+            both_r9700b_device=$(_resolve_dual_device r9700b "$R9700B_BINARY" "$both_r9700a_device")
             [[ -z "$both_r9700a_device" ]] && error "Could not resolve a Vulkan device for r9700a via --list-devices."
             [[ -z "$both_r9700b_device" ]] && error "Could not resolve a Vulkan device for r9700b via --list-devices."
             _start_dual_instance "r9700a" "$R9700A_PORT" "$R9700A_BINARY" "$R9700A_ENV" "$model_r9700a" "$ctx" "$both_r9700a_device"
@@ -2593,9 +2725,11 @@ _stop_rad_instance() {
 # Launch one instance container (does not wait for readiness).
 _launch_rad_instance() {
     local key="$1" model_file="$2" model_name="$3" ctx="$4" seqs="$5" thinking="$6"
-    local port="${RAD_INST_PORT[$key]}" gpu cname served model_dir logf
-    # ROCR_VISIBLE_DEVICES takes a comma list: "0" or "0,1".
+    local port="${RAD_INST_PORT[$key]}" gpu devices cname served model_dir logf
+    # ROCR_VISIBLE_DEVICES takes a comma list of hardware IDs or indices.
     gpu=$(tr ' ' ',' <<< "${RAD_INST_GPUS[$key]}")
+    # shellcheck disable=SC2086
+    devices=$(rocr_devices ${RAD_INST_GPUS[$key]}) || return 1
     cname=$(rad_container "$key")
     served=$(rad_served_name "$key" "$model_name")
     model_dir=$(dirname "$model_file")
@@ -2610,7 +2744,7 @@ _launch_rad_instance() {
     local -a run_opts=(--network host --init --ulimit memlock=-1
         --device /dev/kfd --device /dev/dri
         --security-opt seccomp=unconfined --security-opt label=disable --group-add keep-groups
-        -e "ROCR_VISIBLE_DEVICES=${gpu}"
+        -e "ROCR_VISIBLE_DEVICES=${devices}"
         -v "${model_dir}:/models:ro")
 
     if [[ "$major" -ge 2 ]]; then
@@ -3057,6 +3191,8 @@ cmd_start_gen() {
     [[ -f "$model_file" ]] || error "video model not found: ${model_name} (see list-models-gen)"
     local gpu="${GEN_GPU}"
     [[ -n "${GPU_ARG_GIVEN:-}" && "$GPU_ID" =~ ^[0-9]+$ ]] && gpu="$GPU_ID"
+    local devices
+    devices=$(rocr_devices "$gpu") || return 1
 
     if is_gen_running "$GEN_NAME"; then
         warn "The video server is already running; replacing it."
@@ -3105,7 +3241,7 @@ cmd_start_gen() {
     local -a run_opts=(--network host --init --ulimit memlock=-1
         --device /dev/kfd --device /dev/dri
         --security-opt seccomp=unconfined --security-opt label=disable --group-add keep-groups
-        -e "ROCR_VISIBLE_DEVICES=${gpu}"
+        -e "ROCR_VISIBLE_DEVICES=${devices}"
         -v "${GEN_MODELS_DIR}:/models:ro" -v "${GEN_YAML}:/cfg/radiance.yaml:ro")
     { echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting video server (GPU ${gpu}, port ${GEN_PORT}): ${GEN_IMAGE}"; cat "$GEN_YAML"; } > "$GEN_LOG"
     info "Launching video server (${model_name}, GPU ${gpu}, port ${GEN_PORT})..."

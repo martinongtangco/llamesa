@@ -24,6 +24,17 @@ base commands work.
 > assume the two cards behave identically for bandwidth-sensitive workloads without
 > testing, since PCIe topology per-slot can still differ even with identical GPUs.
 
+> **Third-card test (2026-12-29):** an RX 9070 GRE (12GB) was added on a riser for an
+> afternoon, then removed. It ran at PCIe 4.0 x2 in PCIE6 without errors, but it renumbered the
+> R9700s (GPU 1 became the GRE), so LLaMesa now identifies cards by hardware ID; see
+> [Pinning cards by hardware ID](#pinning-cards-by-hardware-id).
+>
+> | Slot | Link | Card | llamesa GPU |
+> |---|---|---|---|
+> | PCIE1 (top, CPU) | 4.0 x16 | R9700, drives the display | 0 (`r9700a`) |
+> | PCIE4 (middle, chipset) | 4.0 x4 | R9700 | 1 (`r9700b`) |
+> | PCIE6 (bottom, chipset) | 4.0 x2 | empty | none |
+
 > **Read [Known Limitations](#known-limitations) before relying on either mode.**
 > `-dual` is confirmed fully working on both GPUs, now that it runs on a dedicated ROCm
 > build (see [Two backends](#two-backends-why-dual-is-rocm-and-big-is-vulkan) below).
@@ -217,6 +228,32 @@ entries share the same `vram_gb`.
 
 ---
 
+## Pinning cards by hardware ID
+
+GPU numbers follow PCI bus order for ROCm and a different order for Vulkan (the card driving
+the display comes first), so adding, moving or losing a card can make "GPU 1" a different card.
+Set `uuid` on each `gpus[]` entry to tie it to one physical card. List the IDs with:
+
+```bash
+for c in /sys/class/drm/card[0-9]; do
+  echo "$(basename "$(readlink -f $c/device)") GPU-$(cat $c/device/unique_id)"
+done
+```
+
+| Commands | With `uuid` set |
+|---|---|
+| `start-rad`, `start-gen` | The ID is passed as `ROCR_VISIBLE_DEVICES` |
+| `start` | The ID is passed as `HIP_VISIBLE_DEVICES`; Vulkan builds get the matching `GGML_VK_VISIBLE_DEVICES`. Without it a Vulkan build spreads the model over every card |
+| `start-big` | `GGML_VK_VISIBLE_DEVICES` is limited to the `gpus[]` cards (by VRAM size when no `uuid` is set) |
+| `start-dual`, `restart-dual` | Each server sees only GPU 0 and GPU 1, in that order, and uses its own; without `uuid` they are picked by VRAM size |
+| Status | VRAM and load are read from the card with that ID |
+
+`start`, `start-rad` and `start-gen` refuse to run when a configured card is not detected,
+instead of loading the model on another one. To renumber cards, swap their `uuid` values. An empty or absent `uuid` keeps the old numbering.
+Leave a card out of `gpus[]` to keep LLaMesa off it. After replacing a card, update its `uuid`.
+
+---
+
 ## Config setup
 
 Both `dual_gpu` and `vulkan_split` are **optional, top-level** keys in
@@ -233,8 +270,8 @@ Reference values for this hardware:
 
 | Setting | Value |
 |---|---|
-| R9700A port (bus `06:00.0`, existing card) | `1234` |
-| R9700B port (bus `0f:00.0`, new card) | `1235` |
+| R9700A port (GPU 0, top slot) | `1234` |
+| R9700B port (GPU 1, middle slot) | `1235` |
 | Vulkan split (`-big`) port | `1236` |
 | `dual_gpu.r9700a.llama_binary` / `dual_gpu.r9700b.llama_binary` | ROCm build, e.g. `~/llama.cpp-rocm/build-rocm/bin/llama-server` |
 | `dual_gpu.r9700a.env` / `dual_gpu.r9700b.env` | `{}` — no env vars needed. In particular, do **not** set `HIP_VISIBLE_DEVICES`: it restricts the device list `_resolve_device_index` reads from `--list-devices`, which conflicts with `-sm none -mg <index>` needing to see and select from *both* devices. |
