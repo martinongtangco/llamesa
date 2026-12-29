@@ -1,6 +1,7 @@
 #!/bin/bash
 # Variables set below are read by the sourced llamesa.sh functions.
-# shellcheck disable=SC2034
+# distrobox is stubbed below and called by those functions, not directly.
+# shellcheck disable=SC2034,SC2329
 # Tests GPU selection by hardware ID (gpus[].uuid) with an extra card between two
 # identical ones. usage: bash server/tests/gpu_uuid.sh   (needs jq)
 set -u
