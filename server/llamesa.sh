@@ -2335,16 +2335,23 @@ cmd_logs_dual() {
 # its own models_dir, default_context, max_num_seqs, kv_cache_dtype,
 # speculative, gpu_headroom_mib, image, served_model_name, placement,
 # host_pool_mib, tp_wire, max_num_batched_tokens, prefix_cache_mib,
-# ngram_placement and min_free_ram_mb; anything unset falls back to the
-# radiance block.
+# ngram_placement, vision_tower_placement, host_headroom_mib and
+# min_free_ram_mb; anything unset falls back to the radiance block.
 #
 # radiance.model_options[<model>] overrides those per model file, on whichever
 # instance it starts: image, kv_cache_dtype, gpu_headroom_mib, placement,
 # host_pool_mib, tp_wire, max_num_batched_tokens, prefix_cache_mib,
-# ngram_placement, min_free_ram_mb, and native_context (the model's trained
+# ngram_placement, vision_tower_placement, host_headroom_mib (host RAM left
+# unclaimed), min_free_ram_mb, and native_context (the model's trained
 # maximum, reported by list-models-rad). A null value leaves the key out of the YAML
 # (the engine default), so a model can drop an instance setting tuned for
 # another model (TP2's Flash-Next expert tiering, for example).
+#
+# placement expert_tiered also works on a one-GPU instance: a 12 GB card can
+# serve a model whose file is larger than VRAM or RAM (see docs/livingroom.md).
+#
+# radiance.host is the address the servers listen on, 0.0.0.0 when unset. A
+# single address (the machine's Tailscale IP) keeps them off the home network.
 
 # Populates RAD_IMAGE, RAD_MODELS_DIR, RAD_NAME (container prefix),
 # RAD_SERVED_BASE, RAD_DEFAULT_CTX (context used when --ctx is not given, falls
@@ -2482,6 +2489,20 @@ rad_instance_on_gpu() {
     return 1
 }
 
+# Host for this machine's own requests to a server listening on address $1. A
+# server bound to one address does not answer on localhost.
+rad_local_host() {
+    case "$1" in
+        ""|0.0.0.0|"::") echo localhost ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# True when MODEL on instance KEY keeps part of its experts in host RAM.
+rad_tiers_experts() {
+    [[ "$(rad_eff "$2" placement "$(rad_inst_own "$1" placement)")" == "expert_tiered" ]]
+}
+
 rad_container()    { echo "${RAD_NAME}-$1"; }
 rad_log_file()     { echo "${LLAMESA_DIR}/rad-$1.log"; }
 rad_session_file() { echo "${LLAMESA_DIR}/rad_session_$1.json"; }
@@ -2588,23 +2609,24 @@ _write_rad_yaml() {
             [[ "$other" != "$served" && "$other" != "$base" && "$other" != "$model_name" ]] && aliases+=("\"${other}\"")
         done
     fi
-    local placement host_pool tp_wire batched prefix_cache ngram
+    local placement host_pool tp_wire batched prefix_cache ngram vision host_headroom
     placement=$(rad_eff "$model_name" placement "$(rad_inst_own "$key" placement)")
     host_pool=$(rad_eff "$model_name" host_pool_mib "$(rad_inst_own "$key" host_pool_mib)")
     tp_wire=$(rad_eff "$model_name" tp_wire "$(rad_inst_own "$key" tp_wire)")
     batched=$(rad_eff "$model_name" max_num_batched_tokens "$(rad_inst_own "$key" max_num_batched_tokens)")
     prefix_cache=$(rad_eff "$model_name" prefix_cache_mib "$(rad_inst_own "$key" prefix_cache_mib)")
     ngram=$(rad_eff "$model_name" ngram_placement "$(rad_inst_own "$key" ngram_placement)")
+    vision=$(rad_eff "$model_name" vision_tower_placement "$(rad_inst_own "$key" vision_tower_placement)")
+    host_headroom=$(rad_eff "$model_name" host_headroom_mib "$(rad_inst_own "$key" host_headroom_mib)")
     {
         echo "# written by llamesa.sh start-rad; regenerated on every start"
         echo "server:"
         echo "  host: ${RAD_HOST}"
         echo "  port: ${port}"
         echo "cards: [${cards}]"
-        if [[ -n "$headroom" ]]; then
-            echo "memory:"
-            echo "  gpu-headroom-mib: ${headroom}"
-        fi
+        [[ -n "${headroom}${host_headroom}" ]] && echo "memory:"
+        [[ -n "$headroom" ]]      && echo "  gpu-headroom-mib: ${headroom}"
+        [[ -n "$host_headroom" ]] && echo "  host-headroom-mib: ${host_headroom}"
         echo "models:"
         echo "  \"${served}\":"
         if [[ ${#aliases[@]} -gt 0 ]]; then
@@ -2619,6 +2641,7 @@ _write_rad_yaml() {
         [[ -n "$batched" ]]      && echo "    max-num-batched-tokens: ${batched}"
         [[ -n "$prefix_cache" ]] && echo "    prefix-cache-mib: ${prefix_cache}"
         [[ -n "$ngram" ]]        && echo "    ngram-placement: ${ngram}"
+        [[ -n "$vision" ]]       && echo "    vision-tower-placement: ${vision}"
         echo "    max-model-len: ${ctx}"
         echo "    kv-cache-dtype: ${kv}"
         echo "    max-num-seqs: ${seqs}"
@@ -2913,8 +2936,8 @@ cmd_start_rad() {
 
     local need_mb avail_mb
     avail_mb=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}')
-    if rad_is_multi "$first"; then
-        # A multi-GPU instance usually serves a model larger than RAM: it tiers
+    if rad_is_multi "$first" || rad_tiers_experts "$first" "$model_name"; then
+        # Such an instance usually serves a model larger than RAM: it tiers
         # experts between VRAM, the pinned host pool and the file on disk, so
         # the whole-file check_ram_safety guard does not apply. Radiance pins
         # host_pool_mib plus the embedding, checkpoint slots and arenas up front
@@ -2958,7 +2981,7 @@ cmd_start_rad() {
                 for sk in "${RAD_SEL[@]}"; do _stop_rad_instance "$sk"; done
                 error "Radiance ${failed} exited during startup — see $(rad_log_file "$failed")"
             fi
-            if curl -sf --max-time 2 "http://localhost:${RAD_INST_PORT[$key]}/health" >/dev/null 2>&1; then
+            if curl -sf --max-time 2 "http://$(rad_local_host "$RAD_HOST"):${RAD_INST_PORT[$key]}/health" >/dev/null 2>&1; then
                 ready=$((ready + 1))
             fi
         done
@@ -3263,7 +3286,7 @@ cmd_start_gen() {
             fi
             error "the video server exited during startup — see ${GEN_LOG}"
         fi
-        if curl -sf --max-time 2 "http://localhost:${GEN_PORT}/health" >/dev/null 2>&1; then
+        if curl -sf --max-time 2 "http://$(rad_local_host "$GEN_HOST"):${GEN_PORT}/health" >/dev/null 2>&1; then
             printf '{\n  "model": "%s",\n  "gpu": %s,\n  "port": %s,\n  "image": "%s"\n}\n' \
                 "$model_name" "$gpu" "$GEN_PORT" "$GEN_IMAGE" > "$GEN_SESSION"
             info "Video server is ready!"
