@@ -1,0 +1,31 @@
+{
+  "default_context": 262144,
+  "default_thinking": true,
+  "gpus": [
+    { "id": 0, "name": "GRE", "port": 1234, "vram_gb": 12, "hip_device": 0, "drm_card": 1, "env": {}, "uuid": "GPU-0123456789abcdef" }
+  ],
+  "radiance": {
+    "host": "100.64.0.10",
+    "image": "docker.io/stilldeadcode/radiance:2.5.0",
+    "models_dir": "/var/mnt/games/models-radiance",
+    "default_context": 262144,
+    "max_num_seqs": 1,
+    "instances": {
+      "gre": { "gpu": 0, "port": 1234, "served_model_name": "qwen4-35b-living" }
+    },
+    "model_options": {
+      "qwen4-35b-a3b-iqr-v4": {
+        "kv_cache_dtype": "i4r",
+        "gpu_headroom_mib": 128,
+        "host_headroom_mib": 3072,
+        "placement": "expert_tiered",
+        "host_pool_mib": 15872,
+        "ngram_placement": "disk",
+        "vision_tower_placement": "ram",
+        "max_num_batched_tokens": 1024,
+        "min_free_ram_mb": 23552,
+        "native_context": 1048576
+      }
+    }
+  }
+}
