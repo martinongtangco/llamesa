@@ -16,10 +16,10 @@
     "model_options": {
       "qwen4-35b-a3b-iqr-v4": {
         "kv_cache_dtype": "i4r",
-        "gpu_headroom_mib": 128,
+        "gpu_headroom_mib": 768,
         "host_headroom_mib": 3072,
         "placement": "expert_tiered",
-        "host_pool_mib": 15872,
+        "host_pool_mib": 16640,
         "ngram_placement": "disk",
         "vision_tower_placement": "ram",
         "max_num_batched_tokens": 1024,

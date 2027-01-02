@@ -22,12 +22,25 @@ expert tiering, `min_free_ram_mb` replaces the usual check that the whole file f
    answers only there, not on the home network. Leave it out to listen on every address.
 3. On Windows, add the PC under `servers` in `~/.llamesa/config.json`. Switch with `/servers`.
 4. In Pi, add a provider with the base URL `http://<tailscale ip>:1234/v1` and the model
-   id `qwen4-35b-living`.
+   id `qwen4-35b-living`. Set `"input": ["text", "image"]`, or Pi never sends it pictures, and
+   `"samplingParams": { "thinking_token_budget": 8192 }`, or long thinking can use up the reply.
 
 Use `/start` and `/stop` as usual. `/start-2nd`, `/start-tp2`, `/start-big` and the
 video commands need hardware this PC does not have.
 
-## Measured, 2027-01-01 (262144 context, one request at a time)
+## Leave VRAM for the TV
+
+The TV shares this card. On 2027-01-02, with `gpu_headroom_mib` at 128, the HDMI link
+dropped and came back while a model was loaded. The kernel logged `Failed to pin
+framebuffer: -ENOMEM`, gamescope crashed several times, and Radiance stopped around the
+same time. The setting is now 768, with `host_pool_mib` raised from 15872 to 16640 for the
+experts that no longer fit in VRAM. That leaves about 600 MiB free after a 238k-token
+prompt, and about 6 GB of RAM. Decode on short prompts was 68-77 tok/s, against 72-85 at 128.
+While the TV is off it drops the link for a second every 35 to 45 s. At 768 more than 30 of
+those drops passed without an error. Restarting gamescope by hand worked at both settings,
+so the crash at 128 was seen once and not reproduced.
+
+## Measured, 2027-01-01 (262144 context, one request at a time, headroom 128)
 
 | | i4r KV (used) | i8 KV |
 |---|---|---|
